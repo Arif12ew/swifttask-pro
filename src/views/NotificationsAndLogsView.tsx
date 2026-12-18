@@ -65,12 +65,12 @@ export const NotificationsView: React.FC<{ onUpdated: () => void }> = ({ onUpdat
                 n.is_read ? 'bg-white' : 'bg-zinc-50'
               }`}
             >
-              <div>
-                <p className="text-sm font-semibold text-[#111215]">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-[#111215] break-words">
                   {!n.is_read && <span className="inline-block w-2 h-2 rounded-full bg-[#111215] mr-2" />}
                   {n.title}
                 </p>
-                <p className="text-xs text-zinc-600 mt-1">{n.message}</p>
+                <p className="text-xs text-zinc-600 mt-1 break-words">{n.message}</p>
                 <p className="text-[11px] text-zinc-400 font-mono mt-1">
                   {new Date(n.created_at).toLocaleString()}
                 </p>

@@ -29,6 +29,7 @@ const EXCLUDED_DIRS = new Set([
   'data',
   '.vite',
   '.next',
+  '.aistudio',
 ]);
 
 function collectFiles(rootDir: string, currentDir: string, out: Array<{ relPath: string; absPath: string }>) {
@@ -40,6 +41,7 @@ function collectFiles(rootDir: string, currentDir: string, out: Array<{ relPath:
 
     const abs = path.join(currentDir, entry.name);
     const rel = path.relative(rootDir, abs).split(path.sep).join('/');
+    if (rel === 'public/assets/aistudio' || rel.startsWith('public/assets/aistudio/')) continue;
     if (entry.isDirectory()) {
       collectFiles(rootDir, abs, out);
     } else if (entry.isFile()) {

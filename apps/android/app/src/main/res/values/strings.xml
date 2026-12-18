@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SwiftTask Companion</string>
+    <string name="accessibility_service_desc">Observes permitted phone screen navigation and UI interactions strictly while Live Training is active.</string>
+</resources>

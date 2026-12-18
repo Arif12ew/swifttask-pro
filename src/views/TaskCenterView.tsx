@@ -10,6 +10,7 @@ import {
   Play,
   Send,
   ShieldCheck,
+  SkipForward,
   X,
 } from 'lucide-react';
 import type { AccountRecord, DeliveryMode, TaskRecord } from '../../packages/shared-types/index.ts';
@@ -18,12 +19,14 @@ import { VirtualList } from '../components/VirtualList';
 
 interface TaskCenterViewProps {
   accounts: AccountRecord[];
+  initialSearch?: string;
   onOpenAccountWorkspace: (accountId: string) => void;
   onRefreshDashboard: () => void;
 }
 
 export const TaskCenterView: React.FC<TaskCenterViewProps> = ({
   accounts,
+  initialSearch = '',
   onOpenAccountWorkspace,
   onRefreshDashboard,
 }) => {
@@ -33,8 +36,13 @@ export const TaskCenterView: React.FC<TaskCenterViewProps> = ({
   const [totalCount, setTotalCount] = useState(0);
   const [statusFilter, setStatusFilter] = useState('all');
   const [accountFilter, setAccountFilter] = useState('all');
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch);
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    setSearch(initialSearch);
+    setPage(1);
+  }, [initialSearch]);
 
   const [selectedTask, setSelectedTask] = useState<TaskRecord | null>(null);
   const [taskEvents, setTaskEvents] = useState<Array<{ id: string; event_type: string; actor: string; detail: string; created_at: string }>>([]);
@@ -99,16 +107,30 @@ export const TaskCenterView: React.FC<TaskCenterViewProps> = ({
 
   const handleTaskAction = async (
     taskId: string,
-    action: 'approve' | 'reject' | 'start' | 'complete' | 'fail'
+    action: 'approve' | 'reject' | 'start' | 'complete' | 'skip' | 'fail'
   ) => {
     setActionNotice(null);
     try {
+      let noticeText = `Task updated (${action}).`;
       if (action === 'complete') {
-        await apiRequest(`/api/tasks/${taskId}/complete`, {
+        const res = await apiRequest<{ autoFetchedTasks?: number }>(`/api/tasks/${taskId}/complete`, {
           method: 'POST',
           body: JSON.stringify({ confirmed: true, verification_note: completionNote }),
         });
         setConfirmCompleteModal(false);
+        if (res.autoFetchedTasks) {
+          noticeText = `Task completed and ${res.autoFetchedTasks} next task auto-fetched from provider.`;
+        }
+      } else if (action === 'skip') {
+        const res = await apiRequest<{ autoFetchedTasks?: number }>(`/api/tasks/${taskId}/skip`, {
+          method: 'POST',
+          body: JSON.stringify({ reason: 'Skipped by operator' }),
+        });
+        if (res.autoFetchedTasks) {
+          noticeText = `Task skipped and ${res.autoFetchedTasks} replacement task auto-fetched from provider.`;
+        } else {
+          noticeText = 'Task skipped.';
+        }
       } else if (action === 'reject') {
         await apiRequest(`/api/tasks/${taskId}/reject`, {
           method: 'POST',
@@ -127,7 +149,7 @@ export const TaskCenterView: React.FC<TaskCenterViewProps> = ({
       if (selectedTask?.id === taskId) {
         await openTaskDetails(selectedTask);
       }
-      setActionNotice(`Task updated (${action}).`);
+      setActionNotice(noticeText);
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : 'Action failed');
     }
@@ -206,9 +228,9 @@ export const TaskCenterView: React.FC<TaskCenterViewProps> = ({
       </div>
 
       {actionNotice && (
-        <div className="rounded-xl bg-[#14161B] border border-white/15 px-4 py-2.5 text-xs text-zinc-200 flex items-center justify-between">
-          <span>{actionNotice}</span>
-          <button type="button" onClick={() => setActionNotice(null)} className="text-zinc-400 hover:text-white">
+        <div className="rounded-xl bg-[#14161B] border border-white/15 px-4 py-2.5 text-xs text-zinc-200 flex items-center justify-between gap-3">
+          <span className="min-w-0 break-words">{actionNotice}</span>
+          <button type="button" onClick={() => setActionNotice(null)} className="text-zinc-400 hover:text-white shrink-0">
             Dismiss
           </button>
         </div>
@@ -262,6 +284,15 @@ export const TaskCenterView: React.FC<TaskCenterViewProps> = ({
                     <span className="text-zinc-500 shrink-0">Received</span>
                     <span className="font-mono text-right">{new Date(selectedTask.received_at).toLocaleString()}</span>
                   </div>
+                  {(selectedTask.provider_name || (selectedTask.reward_amount ?? 0) > 0) && (
+                    <div className="py-2.5 flex justify-between gap-3">
+                      <span className="text-zinc-500 shrink-0">Provider & Reward</span>
+                      <span className="font-mono font-semibold text-emerald-700 text-right">
+                        {selectedTask.provider_name || 'External Provider'} · {selectedTask.currency || 'BDT'}{' '}
+                        {Number(selectedTask.reward_amount || 0).toFixed(2)}
+                      </span>
+                    </div>
+                  )}
                   {selectedTask.failure_reason && (
                     <div className="py-2.5 flex justify-between gap-4 text-red-600">
                       <span className="shrink-0">Note / Failure Reason</span>
@@ -323,7 +354,7 @@ export const TaskCenterView: React.FC<TaskCenterViewProps> = ({
                     Open in Account Workspace
                   </button>
 
-                  {selectedTask.status !== 'completed' && selectedTask.status !== 'rejected' && (
+                  {selectedTask.status !== 'completed' && selectedTask.status !== 'rejected' && selectedTask.status !== 'skipped' && (
                     <button
                       type="button"
                       onClick={() => setConfirmCompleteModal(true)}
@@ -331,6 +362,17 @@ export const TaskCenterView: React.FC<TaskCenterViewProps> = ({
                     >
                       <Check className="w-3.5 h-3.5" />
                       Mark as Completed
+                    </button>
+                  )}
+
+                  {selectedTask.status !== 'completed' && selectedTask.status !== 'skipped' && (
+                    <button
+                      type="button"
+                      onClick={() => handleTaskAction(selectedTask.id, 'skip')}
+                      className="px-4 py-2.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-800 text-xs font-semibold hover:bg-amber-100 inline-flex items-center gap-1.5"
+                    >
+                      <SkipForward className="w-3.5 h-3.5" />
+                      Skip Task
                     </button>
                   )}
 
@@ -393,6 +435,7 @@ export const TaskCenterView: React.FC<TaskCenterViewProps> = ({
                   <option value="approved">Approved</option>
                   <option value="in_progress">In Progress</option>
                   <option value="completed">Completed</option>
+                  <option value="skipped">Skipped</option>
                   <option value="rejected">Rejected</option>
                   <option value="failed">Failed</option>
                 </select>
@@ -450,6 +493,7 @@ export const TaskCenterView: React.FC<TaskCenterViewProps> = ({
                         <p className="font-medium text-[#111215] truncate">{t.title}</p>
                         <p className="text-[11px] text-zinc-400 font-mono truncate">
                           {new Date(t.received_at).toLocaleDateString()} · {t.platform}
+                          {(t.reward_amount ?? 0) > 0 ? ` · ${t.currency || 'BDT'} ${Number(t.reward_amount).toFixed(2)}` : ''}
                         </p>
                       </div>
                       <div className="hidden sm:block col-span-2">

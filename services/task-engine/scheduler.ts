@@ -13,6 +13,9 @@ export const IncomingTaskSchema = z.object({
   title: z.string().min(1).max(240),
   description: z.string().max(4000).optional().default(''),
   task_type: z.string().min(1).max(64).optional().default('manual_review'),
+  provider_id: z.string().max(128).optional().nullable(),
+  reward_amount: z.number().min(0).max(1_000_000).optional(),
+  currency: z.string().min(1).max(12).optional(),
   scheduled_for: z.string().optional().nullable(),
   external_schedule_note: z.string().max(500).optional(),
   metadata: z.record(z.string(), z.unknown()).optional().default({}),
@@ -44,7 +47,13 @@ export function ingestExternalTask(
   db: DatabaseSync,
   ownerId: string,
   payload: IncomingTaskInput,
-  options: { integrationId?: string | null; signatureValid: boolean }
+  options: {
+    integrationId?: string | null;
+    providerId?: string | null;
+    defaultReward?: number;
+    defaultCurrency?: string;
+    signatureValid: boolean;
+  }
 ): { accepted: boolean; duplicate: boolean; taskId: string; accountId: string } {
   // 1. Idempotency check
   const existingWebhook = db
@@ -100,13 +109,19 @@ export function ingestExternalTask(
     .prepare(`SELECT COALESCE(MAX(queue_position), 0) as maxPos FROM task_assignments WHERE account_id = ?`)
     .get(targetAccount.id) as { maxPos: number };
 
+  const resolvedProviderId = payload.provider_id ?? options.providerId ?? null;
+  const resolvedReward =
+    typeof payload.reward_amount === 'number' ? payload.reward_amount : options.defaultReward ?? 0;
+  const resolvedCurrency = payload.currency || options.defaultCurrency || 'BDT';
+
   db.prepare(`
-    INSERT INTO tasks (id, owner_id, external_task_id, account_id, platform, title, description, target_url, task_type, status, approval_status, scheduled_for, received_at, metadata_json)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+    INSERT INTO tasks (id, owner_id, external_task_id, provider_id, account_id, platform, title, description, target_url, task_type, status, approval_status, reward_amount, currency, scheduled_for, received_at, metadata_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
   `).run(
     taskId,
     ownerId,
     payload.external_task_id,
+    resolvedProviderId,
     targetAccount.id,
     payload.platform,
     payload.title,
@@ -114,6 +129,8 @@ export function ingestExternalTask(
     payload.url,
     payload.task_type,
     status,
+    resolvedReward,
+    resolvedCurrency,
     payload.scheduled_for || null,
     nowIso,
     JSON.stringify(payload.metadata || {})
@@ -166,6 +183,9 @@ export function ingestExternalTask(
   realtimeHub.broadcastToUser(ownerId, 'task:created', {
     id: taskId,
     account_id: targetAccount.id,
+    isolation_partition: `persist:${targetAccount.id}`,
+    target_url: payload.url,
+    platform: payload.platform,
     title: payload.title,
     status,
   });

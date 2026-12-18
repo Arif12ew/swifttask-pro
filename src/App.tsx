@@ -7,6 +7,7 @@ import {
   Bot,
   Cable,
   Home,
+  KeyRound,
   LayoutDashboard,
   ListTodo,
   LogOut,
@@ -42,6 +43,9 @@ const PermissionCenterView = lazy(() =>
 const ConnectorView = lazy(() =>
   import('./views/ConnectorView').then((m) => ({ default: m.ConnectorView }))
 );
+const TaskProvidersView = lazy(() =>
+  import('./views/TaskProvidersView').then((m) => ({ default: m.TaskProvidersView }))
+);
 const AnalyticsView = lazy(() => import('./views/AnalyticsView').then((m) => ({ default: m.AnalyticsView })));
 const NotificationsView = lazy(() =>
   import('./views/NotificationsAndLogsView').then((m) => ({ default: m.NotificationsView }))
@@ -49,12 +53,16 @@ const NotificationsView = lazy(() =>
 const SecurityLogsView = lazy(() =>
   import('./views/NotificationsAndLogsView').then((m) => ({ default: m.SecurityLogsView }))
 );
+const AssistantHubView = lazy(() =>
+  import('./views/AssistantHubView').then((m) => ({ default: m.AssistantHubView }))
+);
 const SettingsView = lazy(() => import('./views/SettingsView').then((m) => ({ default: m.SettingsView })));
 
 type NavSection =
   | 'dashboard'
   | 'accounts'
   | 'tasks'
+  | 'providers'
   | 'training'
   | 'permissions'
   | 'connector'
@@ -69,6 +77,7 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.ComponentTyp
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'accounts', label: 'Account Center', icon: Users },
   { id: 'tasks', label: 'Task Center', icon: ListTodo },
+  { id: 'providers', label: 'Task Providers', icon: KeyRound },
   { id: 'training', label: 'Training Center', icon: Sliders },
   { id: 'permissions', label: 'Permission Center', icon: Shield },
   { id: 'connector', label: 'Connector Hub', icon: Cable },
@@ -134,7 +143,8 @@ export default function App() {
       msg.event === 'task:updated' ||
       msg.event === 'account:created' ||
       msg.event === 'account:updated' ||
-      msg.event === 'delivery:ready'
+      msg.event === 'delivery:ready' ||
+      msg.event === 'provider:synced'
     ) {
       loadDashboard();
     }
@@ -427,13 +437,26 @@ export default function App() {
                 {section === 'tasks' && (
                   <TaskCenterView
                     accounts={dashboard?.accounts || []}
+                    initialSearch={globalSearch}
                     onOpenAccountWorkspace={(accId) => handleNavigate('accounts', accId)}
                     onRefreshDashboard={loadDashboard}
                   />
                 )}
 
-                {section === 'training' && <TrainingCenterView key="live" initialTab="live" />}
-                {section === 'library' && <TrainingCenterView key="library" initialTab="library" />}
+                {section === 'providers' && (
+                  <TaskProvidersView
+                    accounts={dashboard?.accounts || []}
+                    onOpenAccountWorkspace={(accId) => handleNavigate('accounts', accId)}
+                    onRefreshDashboard={loadDashboard}
+                  />
+                )}
+
+                {section === 'training' && (
+                  <TrainingCenterView key="live" initialTab="live" accounts={dashboard?.accounts || []} />
+                )}
+                {section === 'library' && (
+                  <TrainingCenterView key="library" initialTab="library" accounts={dashboard?.accounts || []} />
+                )}
 
                 {section === 'permissions' && <PermissionCenterView accounts={dashboard?.accounts || []} />}
 
@@ -443,7 +466,7 @@ export default function App() {
 
                 {section === 'notifications' && <NotificationsView onUpdated={loadDashboard} />}
 
-                {section === 'assistant' && <FloatingAssistant onNavigate={handleNavigate} embeddedMode />}
+                {section === 'assistant' && <AssistantHubView onNavigate={handleNavigate} />}
 
                 {section === 'settings' && <SettingsView />}
 

@@ -1,31 +1,38 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { attachCloudPersistence } from './cloudDb.ts';
 import { encryptSecret, generateToken, hashToken } from './crypto.ts';
 
 let dbInstance: DatabaseSync | null = null;
+
+export function resolveDbPath(customPath?: string): string {
+  return (
+    customPath ||
+    process.env.SQLITE_DB_PATH ||
+    path.resolve(process.cwd(), 'data', 'platform.db')
+  );
+}
 
 export function getDb(customPath?: string): DatabaseSync {
   if (dbInstance && !customPath) {
     return dbInstance;
   }
 
-  const dbPath =
-    customPath ||
-    process.env.SQLITE_DB_PATH ||
-    path.resolve(process.cwd(), 'data', 'platform.db');
+  const dbPath = resolveDbPath(customPath);
 
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
 
-  const db = new DatabaseSync(dbPath);
-  db.exec(`
+  const rawDb = new DatabaseSync(dbPath);
+  rawDb.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
     PRAGMA synchronous = NORMAL;
   `);
 
+  const db = attachCloudPersistence(rawDb, dbPath);
   initSchema(db);
 
   if (!customPath) {
@@ -128,10 +135,49 @@ function initSchema(db: DatabaseSync) {
     );
     CREATE INDEX IF NOT EXISTS idx_external_webhooks_task_id ON external_webhooks(external_task_id);
 
+    CREATE TABLE IF NOT EXISTS task_providers (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      api_base_url TEXT NOT NULL,
+      account_sync_url TEXT,
+      api_key_encrypted TEXT NOT NULL,
+      api_key_masked TEXT NOT NULL,
+      auth_header_name TEXT NOT NULL DEFAULT 'X-API-Key',
+      currency TEXT NOT NULL DEFAULT 'BDT',
+      default_reward REAL NOT NULL DEFAULT 0,
+      auto_fetch_next INTEGER NOT NULL DEFAULT 1,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      last_sync_at TEXT,
+      last_sync_status TEXT,
+      last_error TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_task_providers_owner ON task_providers(owner_id);
+
+    CREATE TABLE IF NOT EXISTS provider_accounts (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider_id TEXT NOT NULL REFERENCES task_providers(id) ON DELETE CASCADE,
+      account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      approval_status TEXT NOT NULL DEFAULT 'pending',
+      provider_sync_status TEXT NOT NULL DEFAULT 'unlinked',
+      external_account_ref TEXT,
+      last_synced_at TEXT,
+      last_error TEXT,
+      approved_by TEXT,
+      approved_at TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(provider_id, account_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_provider_accounts_lookup ON provider_accounts(provider_id, approval_status);
+
     CREATE TABLE IF NOT EXISTS tasks (
       id TEXT PRIMARY KEY,
       owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       external_task_id TEXT UNIQUE,
+      provider_id TEXT REFERENCES task_providers(id) ON DELETE SET NULL,
       account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
       platform TEXT NOT NULL,
       title TEXT NOT NULL,
@@ -140,6 +186,8 @@ function initSchema(db: DatabaseSync) {
       task_type TEXT NOT NULL DEFAULT 'manual_review',
       status TEXT NOT NULL DEFAULT 'pending_approval',
       approval_status TEXT NOT NULL DEFAULT 'pending',
+      reward_amount REAL NOT NULL DEFAULT 0,
+      currency TEXT NOT NULL DEFAULT 'BDT',
       scheduled_for TEXT,
       received_at TEXT NOT NULL DEFAULT (datetime('now')),
       completed_at TEXT,
@@ -334,6 +382,7 @@ function initSchema(db: DatabaseSync) {
       enabled INTEGER NOT NULL DEFAULT 0,
       provider TEXT NOT NULL DEFAULT 'gemini',
       model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+      training_only_isolation INTEGER NOT NULL DEFAULT 1,
       usage_requests INTEGER NOT NULL DEFAULT 0,
       usage_tokens INTEGER NOT NULL DEFAULT 0,
       last_test_status TEXT,
@@ -391,7 +440,48 @@ function initSchema(db: DatabaseSync) {
       last_relay_at TEXT,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS assistant_memories (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      trigger_phrase TEXT NOT NULL,
+      instruction_text TEXT NOT NULL,
+      linked_workflow_id TEXT REFERENCES training_workflows(id) ON DELETE SET NULL,
+      source TEXT NOT NULL DEFAULT 'chat_taught',
+      usage_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_assistant_memories_owner ON assistant_memories(owner_id, updated_at DESC);
   `);
+
+  // Safe idempotent column migrations for pre-existing local/cloud databases
+  const taskCols = (db.prepare(`PRAGMA table_info(tasks)`).all() as Array<{ name: string }>).map((c) => c.name);
+  if (!taskCols.includes('provider_id')) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN provider_id TEXT`);
+  }
+  if (!taskCols.includes('reward_amount')) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN reward_amount REAL NOT NULL DEFAULT 0`);
+  }
+  if (!taskCols.includes('currency')) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN currency TEXT NOT NULL DEFAULT 'BDT'`);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_provider_id ON tasks(provider_id)`);
+
+  const accCols = (db.prepare(`PRAGMA table_info(accounts)`).all() as Array<{ name: string }>).map((c) => c.name);
+  if (!accCols.includes('source_device_id')) {
+    db.exec(`ALTER TABLE accounts ADD COLUMN source_device_id TEXT`);
+  }
+
+  const provCols = (db.prepare(`PRAGMA table_info(task_providers)`).all() as Array<{ name: string }>).map((c) => c.name);
+  if (!provCols.includes('account_sync_url')) {
+    db.exec(`ALTER TABLE task_providers ADD COLUMN account_sync_url TEXT`);
+  }
+
+  const aiCols = (db.prepare(`PRAGMA table_info(ai_provider_settings)`).all() as Array<{ name: string }>).map((c) => c.name);
+  if (!aiCols.includes('training_only_isolation')) {
+    db.exec(`ALTER TABLE ai_provider_settings ADD COLUMN training_only_isolation INTEGER NOT NULL DEFAULT 1`);
+  }
 
   seedPlatformDefaults(db);
 }
@@ -469,6 +559,35 @@ function seedPlatformDefaults(db: DatabaseSync) {
       stmt.run(a.id, a.app_name, a.package_name, a.platform, a.schema_version, a.selector_strategy_json, a.capabilities_json, a.compatibility_status);
     }
   }
+
+  // Ensure Phone Screen / Home Launcher universal adapter always exists for full-phone teaching
+  db.prepare(`
+    INSERT OR IGNORE INTO app_adapters (id, app_name, package_name, platform, schema_version, selector_strategy_json, capabilities_json, compatibility_status)
+    VALUES (?, ?, ?, ?, '1.0.0', ?, ?, 'verified')
+  `).run(
+    'adapter_phone_home',
+    'Phone Screen & All Apps',
+    'com.android.launcher',
+    'phone_screen',
+    JSON.stringify({
+      primary: 'accessibility_id',
+      fallbacks: ['content_desc', 'text_match', 'package_launch'],
+      supports_webview: false,
+      notes: 'Full Android phone-wide screen observation starting from Home screen to any installed app (YouTube, Instagram, Chrome, etc.).',
+    }),
+    JSON.stringify([
+      'navigation',
+      'scrolling',
+      'search',
+      'text_entry',
+      'page_recognition',
+      'element_recognition',
+      'screen_state_detection',
+      'wait_for_loading',
+      'error_detection',
+      'completion_verification',
+    ])
+  );
 
   const existingRules = db.prepare('SELECT COUNT(*) as cnt FROM universal_rules').get() as { cnt: number };
   if (existingRules.cnt === 0) {

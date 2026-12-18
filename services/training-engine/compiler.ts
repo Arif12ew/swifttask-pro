@@ -105,6 +105,11 @@ export function validateAdapterCompatibility(
       .prepare(`SELECT id, app_name, platform, capabilities_json FROM app_adapters WHERE platform = ? LIMIT 1`)
       .get(targetPlatform) as typeof adapter;
   }
+  if (!adapter && targetPlatform !== 'web') {
+    adapter = db
+      .prepare(`SELECT id, app_name, platform, capabilities_json FROM app_adapters WHERE id = 'adapter_phone_home' LIMIT 1`)
+      .get() as typeof adapter;
+  }
 
   if (!adapter) {
     return {

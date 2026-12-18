@@ -6,6 +6,7 @@ interface AiSettings {
   enabled: boolean;
   provider: string;
   model: string;
+  training_only_isolation?: boolean;
   usage_requests: number;
   usage_tokens: number;
   last_test_status: string | null;
@@ -97,15 +98,20 @@ export const SettingsView: React.FC = () => {
       const res = await fetch('/api/export-source.zip', {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
-      if (!res.ok) throw new Error('Unable to generate ZIP archive.');
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => null);
+        throw new Error(errBody?.error || `Unable to generate ZIP archive (HTTP ${res.status}).`);
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = 'ai-automation-platform-source.zip';
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
-      setZipMsg('Full project source ZIP downloaded successfully.');
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      setZipMsg(`Full project source ZIP downloaded (${Math.round(blob.size / 1024)} KB).`);
     } catch (err) {
       setZipMsg(err instanceof Error ? err.message : 'ZIP download failed.');
     } finally {
@@ -130,9 +136,9 @@ export const SettingsView: React.FC = () => {
               <Bot className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-sm font-bold">Optional AI Provider</h2>
+              <h2 className="text-sm font-bold">Optional AI Provider (Training-Only Isolated)</h2>
               <p className="text-xs text-zinc-500">
-                When disabled, deterministic workflows, local screen observation, and rule-based assistant commands run normally.
+                Strictly sandboxed to Training &amp; Manual Voice Q&amp;A. Has zero access to and never blocks automated tasks, providers, or accounts.
               </p>
             </div>
           </div>
@@ -151,7 +157,7 @@ export const SettingsView: React.FC = () => {
         </div>
 
         {ai && (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs">
             <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200">
               <p className="text-zinc-500 mb-1">Model Selection</p>
               <select
@@ -161,7 +167,6 @@ export const SettingsView: React.FC = () => {
               >
                 <option value="gemini-4-hydrogen">Gemini Flash (Balanced)</option>
                 <option value="gemini-3.5-flash-lite">Gemini Flash Lite (Fast)</option>
-                <option value="gemini-4-neon">Gemini Pro (Complex Reasoning)</option>
               </select>
             </div>
 
@@ -169,6 +174,13 @@ export const SettingsView: React.FC = () => {
               <p className="text-zinc-500">Server Secret Status</p>
               <p className="font-semibold mt-1.5">
                 {ai.serverKeyConfigured ? 'Configured in Server Secrets' : 'Not Configured (Local Mode Active)'}
+              </p>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200">
+              <p className="text-emerald-800">Isolation Scope</p>
+              <p className="font-semibold text-emerald-700 mt-1.5">
+                {ai.training_only_isolation !== false ? 'Training-Only (Cannot Block Automation)' : 'Training-Only'}
               </p>
             </div>
 
@@ -225,7 +237,7 @@ export const SettingsView: React.FC = () => {
         ))}
 
         {rotatedCreds && (
-          <div className="rounded-xl bg-zinc-900 text-zinc-100 p-4 text-xs font-mono space-y-1">
+          <div className="rounded-xl bg-zinc-900 text-zinc-100 p-4 text-xs font-mono space-y-1 break-all">
             <p className="text-amber-300 font-sans font-semibold mb-1">
               Copy these credentials now (stored hashed/encrypted on server):
             </p>
@@ -271,9 +283,13 @@ export const SettingsView: React.FC = () => {
 
         {newDeviceInfo && (
           <div className="rounded-xl bg-zinc-900 text-zinc-100 p-4 text-xs font-mono space-y-1 break-all">
+            <p className="text-emerald-300 font-sans font-semibold mb-1">
+              Paste these 3 values inside the SwiftTask Companion APK:
+            </p>
+            <div>Website URL: {window.location.origin}</div>
             <div>Device ID: {newDeviceInfo.deviceId}</div>
             <div>Bearer Token: {newDeviceInfo.deviceToken}</div>
-            <div>WebSocket URL: {newDeviceInfo.wsEndpoint}</div>
+            <div className="text-zinc-400">WS Path: {newDeviceInfo.wsEndpoint}</div>
           </div>
         )}
 
@@ -292,16 +308,16 @@ export const SettingsView: React.FC = () => {
       </div>
 
       {/* Full Source Code ZIP Download */}
-      <div className="rounded-3xl bg-white text-[#111215] border border-zinc-200 p-5 sm:p-6 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+      <div className="rounded-3xl bg-white text-[#111215] border border-zinc-200 p-4 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-2xl bg-[#111215] text-white flex items-center justify-center shrink-0">
               <FileArchive className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-sm font-bold">Export Full Website & Companion Source (.zip)</h2>
+              <h2 className="text-sm font-bold">Export Full Website &amp; Companion Source (.zip)</h2>
               <p className="text-xs text-zinc-500">
-                Download the complete frontend, Express backend, database schema, tests, and Android Kotlin source in one ZIP archive.
+                Download the complete latest frontend, Express backend, database schema, deployment config, and Android Kotlin source in one ZIP archive.
               </p>
             </div>
           </div>
@@ -309,9 +325,9 @@ export const SettingsView: React.FC = () => {
             type="button"
             onClick={handleDownloadSourceZip}
             disabled={downloadingZip}
-            className="h-10 px-5 rounded-full bg-[#111215] text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-zinc-800 disabled:opacity-60 shrink-0"
+            className="w-full sm:w-auto justify-center h-10 px-5 rounded-xl bg-[#111215] text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-zinc-800 disabled:opacity-60 shrink-0"
           >
-            <Download className="w-4 h-4" />
+            <Download className="w-4 h-4 shrink-0" />
             <span>{downloadingZip ? 'Packaging ZIP...' : 'Download Full Source (.zip)'}</span>
           </button>
         </div>

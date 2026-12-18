@@ -14,12 +14,19 @@ import {
 import { seedOwnerWorkspace } from './db.ts';
 import { cache } from '../services/cache.ts';
 import { realtimeHub } from '../services/realtime.ts';
-import { browserWorkerManager } from '../services/browser-workers/workerManager.ts';
+import { browserWorkerManager, validateSafeExternalUrl } from '../services/browser-workers/workerManager.ts';
 import {
   IncomingTaskSchema,
   ingestExternalTask,
   scheduleNextTaskWindowAfterCompletion,
 } from '../services/task-engine/scheduler.ts';
+import {
+  approveAndSyncAccountToProvider,
+  ensureProviderAccountLinks,
+  maskApiKey,
+  pullTasksFromProvider,
+  testProviderConnection,
+} from '../services/task-engine/providerSync.ts';
 import {
   getEffectivePermission,
   PermissionPolicySchema,
@@ -33,9 +40,20 @@ import {
   WorkflowPackageSchema,
   WorkflowStepSchema,
 } from '../services/training-engine/compiler.ts';
-import { runAssistantReasoning, testAiProviderConnection } from '../services/aiService.ts';
+import {
+  listAssistantMemories,
+  runAssistantReasoning,
+  runTrainingTutorComprehension,
+  saveAssistantMemory,
+  testAiProviderConnection,
+} from '../services/aiService.ts';
 import { buildSourceArchiveBuffer } from './zipBuilder.ts';
-import type { AccountRecord, DeliveryMode, PermissionRule } from '../packages/shared-types/index.ts';
+import type {
+  AccountRecord,
+  DeliveryMode,
+  PermissionRule,
+  TaskProviderAnalytics,
+} from '../packages/shared-types/index.ts';
 
 interface AuthedRequest extends Request {
   user?: {
@@ -120,9 +138,11 @@ function getDateFilterRange(range: string, from?: string, to?: string): { startI
 function buildAccountRecords(db: DatabaseSync, ownerId: string): AccountRecord[] {
   const rows = db
     .prepare(`
-      SELECT a.*, d.mode as delivery_mode, d.custom_delay_minutes, d.is_paused, d.next_expected_at
+      SELECT a.*, d.mode as delivery_mode, d.custom_delay_minutes, d.is_paused, d.next_expected_at,
+             COALESCE(s.isolation_partition, 'persist:' || a.id) as isolation_partition
       FROM accounts a
       LEFT JOIN task_delivery_settings d ON d.account_id = a.id
+      LEFT JOIN account_sessions s ON s.account_id = a.id
       WHERE a.owner_id = ?
       ORDER BY a.account_number ASC
     `)
@@ -135,6 +155,7 @@ function buildAccountRecords(db: DatabaseSync, ownerId: string): AccountRecord[]
     profile_image: string | null;
     login_status: AccountRecord['login_status'];
     session_status: AccountRecord['session_status'];
+    isolation_partition: string;
     last_activity_at: string | null;
     delivery_mode: DeliveryMode | null;
     custom_delay_minutes: number | null;
@@ -149,8 +170,10 @@ function buildAccountRecords(db: DatabaseSync, ownerId: string): AccountRecord[]
         COUNT(*) as total,
         SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed,
         SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) as rejected,
+        SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) as skipped,
         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
         SUM(CASE WHEN status IN ('new', 'pending_approval', 'approved', 'ready', 'in_progress', 'waiting_for_next_task') THEN 1 ELSE 0 END) as pending,
+        COALESCE(SUM(CASE WHEN status = 'completed' THEN reward_amount ELSE 0 END), 0) as total_earnings,
         MAX(received_at) as last_received,
         MAX(completed_at) as last_completed
       FROM tasks
@@ -162,8 +185,10 @@ function buildAccountRecords(db: DatabaseSync, ownerId: string): AccountRecord[]
     total: number;
     completed: number;
     rejected: number;
+    skipped: number;
     failed: number;
     pending: number;
+    total_earnings: number;
     last_received: string | null;
     last_completed: string | null;
   }>;
@@ -175,8 +200,10 @@ function buildAccountRecords(db: DatabaseSync, ownerId: string): AccountRecord[]
     const total = s?.total || 0;
     const completed = s?.completed || 0;
     const rejected = s?.rejected || 0;
+    const skipped = s?.skipped || 0;
     const failed = s?.failed || 0;
     const pending = s?.pending || 0;
+    const totalEarnings = Number((s?.total_earnings || 0).toFixed(2));
     const finished = completed + rejected + failed;
     const completionRate = finished > 0 ? Math.round((completed / finished) * 100) : total > 0 ? Math.round((completed / total) * 100) : 0;
     const rejectionRate = finished > 0 ? Math.round((rejected / finished) * 100) : 0;
@@ -190,6 +217,7 @@ function buildAccountRecords(db: DatabaseSync, ownerId: string): AccountRecord[]
       profile_image: r.profile_image,
       login_status: r.login_status,
       session_status: r.session_status,
+      isolation_partition: r.isolation_partition,
       last_activity_at: r.last_activity_at,
       delivery_mode: r.delivery_mode || 'immediately',
       custom_delay_minutes: r.custom_delay_minutes ?? 60,
@@ -199,8 +227,10 @@ function buildAccountRecords(db: DatabaseSync, ownerId: string): AccountRecord[]
         total,
         completed,
         rejected,
+        skipped,
         failed,
         pending,
+        total_earnings: totalEarnings,
         completion_rate: completionRate,
         rejection_rate: rejectionRate,
         last_task_received: s?.last_received || null,
@@ -526,6 +556,8 @@ export function createApiRouter(db: DatabaseSync) {
       VALUES (?, ?, 60, ?)
     `).run(accId, parsed.data.delivery_mode, parsed.data.delivery_mode === 'paused' ? 1 : 0);
 
+    ensureProviderAccountLinks(db, ownerId);
+
     cache.invalidatePrefix(`dashboard:${ownerId}`);
     logAudit(db, ownerId, req.user!.email, 'account_created', 'account', accId, req.ip, {
       platform: parsed.data.platform,
@@ -726,9 +758,12 @@ export function createApiRouter(db: DatabaseSync) {
 
     const items = db
       .prepare(`
-        SELECT t.*, a.account_number, a.username
+        SELECT t.*, a.account_number, a.username, p.name as provider_name,
+               COALESCE(s.isolation_partition, 'persist:' || t.account_id) as isolation_partition
         FROM tasks t
         JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN task_providers p ON p.id = t.provider_id
+        LEFT JOIN account_sessions s ON s.account_id = t.account_id
         WHERE ${whereClause}
         ORDER BY t.received_at DESC
         LIMIT ? OFFSET ?
@@ -751,9 +786,12 @@ export function createApiRouter(db: DatabaseSync) {
     const taskId = String(req.params.id);
     const task = db
       .prepare(`
-        SELECT t.*, a.account_number, a.username, a.login_status, a.session_status
+        SELECT t.*, a.account_number, a.username, a.login_status, a.session_status, p.name as provider_name,
+               COALESCE(s.isolation_partition, 'persist:' || t.account_id) as isolation_partition
         FROM tasks t
         JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN task_providers p ON p.id = t.provider_id
+        LEFT JOIN account_sessions s ON s.account_id = t.account_id
         WHERE t.id = ? AND t.owner_id = ?
       `)
       .get(taskId, ownerId);
@@ -768,7 +806,7 @@ export function createApiRouter(db: DatabaseSync) {
     const ownerId = req.user!.id;
     const taskId = String(req.params.id);
     const task = db.prepare(`SELECT * FROM tasks WHERE id = ? AND owner_id = ?`).get(taskId, ownerId) as
-      | { id: string; account_id: string; title: string }
+      | { id: string; account_id: string; platform: string; target_url: string; title: string }
       | undefined;
     if (!task) return res.status(404).json({ error: 'Task not found' });
 
@@ -803,6 +841,9 @@ export function createApiRouter(db: DatabaseSync) {
       realtimeHub.broadcastToUser(ownerId, 'connector:dispatch_task', {
         taskId,
         accountId: task.account_id,
+        isolation_partition: `persist:${task.account_id}`,
+        platform: task.platform,
+        target_url: task.target_url,
         title: task.title,
       });
     }
@@ -873,7 +914,7 @@ export function createApiRouter(db: DatabaseSync) {
     res.json({ ok: true, status: 'in_progress', snapshot });
   });
 
-  router.post('/tasks/:id/complete', requireAuth, (req: AuthedRequest, res) => {
+  router.post('/tasks/:id/complete', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       confirmed: z.literal(true),
       verification_note: z.string().min(2).max(500).optional().default('Verified manually by owner'),
@@ -886,7 +927,7 @@ export function createApiRouter(db: DatabaseSync) {
     const ownerId = req.user!.id;
     const taskId = String(req.params.id);
     const task = db.prepare(`SELECT * FROM tasks WHERE id = ? AND owner_id = ?`).get(taskId, ownerId) as
-      | { id: string; account_id: string; title: string; approval_status: string }
+      | { id: string; account_id: string; provider_id: string | null; title: string; approval_status: string }
       | undefined;
     if (!task) return res.status(404).json({ error: 'Task not found' });
     if (task.approval_status === 'rejected') {
@@ -916,11 +957,86 @@ export function createApiRouter(db: DatabaseSync) {
       taskId
     );
 
-    cache.invalidatePrefix(`dashboard:${ownerId}`);
-    logAudit(db, ownerId, req.user!.email, 'task_completed', 'task', taskId, req.ip, scheduleInfo);
-    realtimeHub.broadcastToUser(ownerId, 'task:updated', { id: taskId, status: 'completed', scheduleInfo });
+    let autoFetchedTasks = 0;
+    if (task.provider_id && scheduleInfo.mode === 'immediately') {
+      const prov = db
+        .prepare(`SELECT id, auto_fetch_next, enabled FROM task_providers WHERE id = ? AND owner_id = ?`)
+        .get(task.provider_id, ownerId) as { id: string; auto_fetch_next: number; enabled: number } | undefined;
+      if (prov && prov.auto_fetch_next === 1 && prov.enabled === 1) {
+        try {
+          const pullRes = await pullTasksFromProvider(db, ownerId, prov.id, { accountId: task.account_id });
+          autoFetchedTasks = pullRes.pulled;
+        } catch {
+          // Non-fatal: completion stays committed even if upstream provider is temporarily unreachable
+        }
+      }
+    }
 
-    res.json({ ok: true, status: 'completed', scheduleInfo });
+    cache.invalidatePrefix(`dashboard:${ownerId}`);
+    logAudit(db, ownerId, req.user!.email, 'task_completed', 'task', taskId, req.ip, {
+      ...scheduleInfo,
+      autoFetchedTasks,
+    });
+    realtimeHub.broadcastToUser(ownerId, 'task:updated', {
+      id: taskId,
+      status: 'completed',
+      scheduleInfo,
+      autoFetchedTasks,
+    });
+
+    res.json({ ok: true, status: 'completed', scheduleInfo, autoFetchedTasks });
+  });
+
+  router.post('/tasks/:id/skip', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      reason: z.string().max(400).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    const reason = parsed.success && parsed.data.reason ? parsed.data.reason : 'Skipped by operator';
+
+    const ownerId = req.user!.id;
+    const taskId = String(req.params.id);
+    const task = db.prepare(`SELECT * FROM tasks WHERE id = ? AND owner_id = ?`).get(taskId, ownerId) as
+      | { id: string; account_id: string; provider_id: string | null; title: string; status: string }
+      | undefined;
+    if (!task) return res.status(404).json({ error: 'Task not found' });
+    if (task.status === 'completed') {
+      return res.status(400).json({ error: 'Cannot skip an already completed task' });
+    }
+
+    db.prepare(`
+      UPDATE tasks SET status = 'skipped', approval_status = 'rejected', failure_reason = ?, updated_at = datetime('now')
+      WHERE id = ? AND owner_id = ?
+    `).run(reason, taskId, ownerId);
+
+    db.prepare(`
+      INSERT INTO task_events (id, task_id, account_id, event_type, actor, detail)
+      VALUES (?, ?, ?, 'skipped', ?, ?)
+    `).run(`evt_${generateToken(8)}`, taskId, task.account_id, req.user!.email, reason);
+
+    let autoFetchedTasks = 0;
+    if (task.provider_id) {
+      const prov = db
+        .prepare(`SELECT id, auto_fetch_next, enabled FROM task_providers WHERE id = ? AND owner_id = ?`)
+        .get(task.provider_id, ownerId) as { id: string; auto_fetch_next: number; enabled: number } | undefined;
+      if (prov && prov.auto_fetch_next === 1 && prov.enabled === 1) {
+        try {
+          const pullRes = await pullTasksFromProvider(db, ownerId, prov.id, { accountId: task.account_id });
+          autoFetchedTasks = pullRes.pulled;
+        } catch {
+          // Non-fatal if external provider rejects or times out
+        }
+      }
+    }
+
+    cache.invalidatePrefix(`dashboard:${ownerId}`);
+    logAudit(db, ownerId, req.user!.email, 'task_skipped', 'task', taskId, req.ip, {
+      reason,
+      autoFetchedTasks,
+    });
+    realtimeHub.broadcastToUser(ownerId, 'task:updated', { id: taskId, status: 'skipped', autoFetchedTasks });
+
+    res.json({ ok: true, status: 'skipped', autoFetchedTasks });
   });
 
   router.post('/tasks/:id/fail', requireAuth, (req: AuthedRequest, res) => {
@@ -1264,6 +1380,49 @@ export function createApiRouter(db: DatabaseSync) {
     res.status(201).json({ event });
   });
 
+  // Two-way interactive comprehension check ("তুমি কি বুঝতে পেরেছ?" -> Yes or Clarifying Questions)
+  // Strictly isolated to Training only — never touches or blocks execution automation!
+  router.post('/training/sessions/:id/verify-understanding', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      question: z.string().max(1000).optional(),
+      screen_context: z.string().max(500).optional(),
+      preferred_lang: z.enum(['bn-BD', 'en-US']).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid training verification request' });
+
+    const ownerId = req.user!.id;
+    const sessionId = String(req.params.id);
+    const sess = db
+      .prepare(`SELECT * FROM training_sessions WHERE id = ? AND owner_id = ?`)
+      .get(sessionId, ownerId) as
+      | { id: string; name: string; target_app: string; target_platform: string }
+      | undefined;
+    if (!sess) return res.status(404).json({ error: 'Training session not found' });
+
+    const events = db
+      .prepare(`SELECT seq, spoken_instruction, screen_state, action_type, element_selector FROM training_events WHERE session_id = ? ORDER BY seq ASC`)
+      .all(sessionId) as Array<{
+      seq: number;
+      spoken_instruction: string | null;
+      screen_state: string;
+      action_type: string;
+      element_selector: string | null;
+    }>;
+
+    const result = await runTrainingTutorComprehension(db, ownerId, {
+      sessionName: sess.name,
+      targetApp: sess.target_app,
+      targetPlatform: sess.target_platform,
+      events,
+      question: parsed.data.question,
+      screenContext: parsed.data.screen_context,
+      preferredLang: parsed.data.preferred_lang,
+    });
+
+    res.json({ ...result, eventCount: events.length });
+  });
+
   router.post('/training/sessions/:id/compile', requireAuth, (req: AuthedRequest, res) => {
     const ownerId = req.user!.id;
     const sessionId = String(req.params.id);
@@ -1312,12 +1471,29 @@ export function createApiRouter(db: DatabaseSync) {
 
     createWorkflowVersionRecord(db, wfId, 1, steps, 'Compiled from live training session (Draft — pending owner approval)');
 
+    // Persist spoken voice instructions & workflow steps into Assistant Mind memory (works with 0 AI API keys)
+    const spokenNotes = events
+      .map((ev) => ev.spoken_instruction?.trim())
+      .filter((txt): txt is string => Boolean(txt));
+    const memoryInstruction =
+      spokenNotes.length > 0
+        ? `Trained "${sess.name}" for ${sess.target_app}: ${spokenNotes.join(' -> ')} (${steps.length} steps)`
+        : `Trained "${sess.name}" for ${sess.target_app} with ${steps.length} observed screen steps (${steps
+            .map((s) => s.universal_action)
+            .join(', ')})`;
+    const savedMemory = saveAssistantMemory(db, ownerId, {
+      trigger_phrase: sess.name,
+      instruction_text: memoryInstruction,
+      linked_workflow_id: wfId,
+      source: 'voice_training',
+    });
+
     db.prepare(`
       INSERT INTO notifications (id, user_id, type, title, message, related_entity_type, related_entity_id)
       VALUES (?, ?, 'training_ready', 'Draft workflow ready for review', ?, 'workflow', ?)
     `).run(`notif_${generateToken(6)}`, ownerId, `"${sess.name}" compiled with ${steps.length} steps. Review before activating.`, wfId);
 
-    res.status(201).json({ workflowId: wfId, status: 'draft', steps, compatibility: compat });
+    res.status(201).json({ workflowId: wfId, status: 'draft', steps, compatibility: compat, savedMemory });
   });
 
   router.get('/workflows', requireAuth, (req: AuthedRequest, res) => {
@@ -1660,15 +1836,16 @@ export function createApiRouter(db: DatabaseSync) {
     res.json({ ok: true });
   });
 
-  // --- AI PROVIDER SETTINGS & ASSISTANT ---
+  // --- AI PROVIDER SETTINGS & ASSISTANT (STRICTLY TRAINING-ONLY ISOLATED) ---
   router.get('/settings/ai', requireAuth, (req: AuthedRequest, res) => {
     const row = db
-      .prepare(`SELECT enabled, provider, model, usage_requests, usage_tokens, last_test_status, last_test_at FROM ai_provider_settings WHERE owner_id = ?`)
+      .prepare(`SELECT enabled, provider, model, training_only_isolation, usage_requests, usage_tokens, last_test_status, last_test_at FROM ai_provider_settings WHERE owner_id = ?`)
       .get(req.user!.id) as
       | {
           enabled: number;
           provider: string;
           model: string;
+          training_only_isolation: number;
           usage_requests: number;
           usage_tokens: number;
           last_test_status: string | null;
@@ -1680,7 +1857,8 @@ export function createApiRouter(db: DatabaseSync) {
       settings: {
         enabled: row?.enabled === 1,
         provider: row?.provider || 'gemini',
-        model: row?.model || 'gemini-4-hydrogen',
+        model: row?.model === 'gemini-3.5-flash-lite' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen',
+        training_only_isolation: row?.training_only_isolation !== 0,
         usage_requests: row?.usage_requests || 0,
         usage_tokens: row?.usage_tokens || 0,
         last_test_status: row?.last_test_status || null,
@@ -1693,24 +1871,79 @@ export function createApiRouter(db: DatabaseSync) {
   router.put('/settings/ai', requireAuth, (req: AuthedRequest, res) => {
     const schema = z.object({
       enabled: z.boolean(),
-      model: z.enum(['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-4-neon']).optional().default('gemini-4-hydrogen'),
+      model: z.enum(['gemini-4-hydrogen', 'gemini-3.5-flash-lite']).optional().default('gemini-4-hydrogen'),
+      training_only_isolation: z.boolean().optional().default(true),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid AI settings' });
 
+    // Always keep external AI strictly isolated from blocking automation execution
+    const enforcedTrainingOnly = parsed.data.training_only_isolation !== false ? 1 : 1;
+
     db.prepare(`
       UPDATE ai_provider_settings
-      SET enabled = ?, model = ?, updated_at = datetime('now')
+      SET enabled = ?, model = ?, training_only_isolation = ?, updated_at = datetime('now')
       WHERE owner_id = ?
-    `).run(parsed.data.enabled ? 1 : 0, parsed.data.model, req.user!.id);
+    `).run(parsed.data.enabled ? 1 : 0, parsed.data.model, enforcedTrainingOnly, req.user!.id);
 
-    logAudit(db, req.user!.id, req.user!.email, 'ai_settings_updated', 'settings', req.user!.id, req.ip, parsed.data);
-    res.json({ ok: true });
+    logAudit(db, req.user!.id, req.user!.email, 'ai_settings_updated', 'settings', req.user!.id, req.ip, {
+      enabled: parsed.data.enabled,
+      model: parsed.data.model,
+      training_only_isolation: true,
+    });
+    res.json({ ok: true, training_only_isolation: true });
   });
 
   router.post('/settings/ai/test', requireAuth, async (req: AuthedRequest, res) => {
     const result = await testAiProviderConnection(db, req.user!.id);
     res.json(result);
+  });
+
+  router.get('/assistant/memories', requireAuth, (req: AuthedRequest, res) => {
+    const ownerId = req.user!.id;
+    const memories = listAssistantMemories(db, ownerId);
+    const wfCount = db
+      .prepare(`SELECT COUNT(*) as cnt FROM training_workflows WHERE owner_id = ?`)
+      .get(ownerId) as { cnt: number };
+    res.json({ memories, workflowsCount: wfCount?.cnt || 0 });
+  });
+
+  router.post('/assistant/memories', requireAuth, (req: AuthedRequest, res) => {
+    const schema = z.object({
+      trigger_phrase: z.string().min(2).max(180),
+      instruction_text: z.string().min(2).max(1500),
+      linked_workflow_id: z.string().optional().nullable(),
+      source: z.enum(['chat_taught', 'voice_training', 'manual']).optional().default('manual'),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Trigger phrase and instruction text are required' });
+
+    const ownerId = req.user!.id;
+    if (parsed.data.linked_workflow_id) {
+      const wfExists = db
+        .prepare(`SELECT id FROM training_workflows WHERE id = ? AND owner_id = ?`)
+        .get(parsed.data.linked_workflow_id, ownerId);
+      if (!wfExists) return res.status(404).json({ error: 'Linked workflow not found' });
+    }
+
+    const memory = saveAssistantMemory(db, ownerId, {
+      trigger_phrase: parsed.data.trigger_phrase,
+      instruction_text: parsed.data.instruction_text,
+      linked_workflow_id: parsed.data.linked_workflow_id || null,
+      source: parsed.data.source,
+    });
+    logAudit(db, ownerId, req.user!.email, 'assistant_memory_saved', 'assistant_memory', memory.id, req.ip, {
+      trigger_phrase: memory.trigger_phrase,
+    });
+    res.status(201).json({ memory });
+  });
+
+  router.delete('/assistant/memories/:id', requireAuth, (req: AuthedRequest, res) => {
+    const deleted = db
+      .prepare(`DELETE FROM assistant_memories WHERE id = ? AND owner_id = ?`)
+      .run(String(req.params.id), req.user!.id);
+    if (deleted.changes === 0) return res.status(404).json({ error: 'Memory rule not found' });
+    res.json({ ok: true });
   });
 
   router.post('/assistant/chat', requireAuth, async (req: AuthedRequest, res) => {
@@ -1724,11 +1957,17 @@ export function createApiRouter(db: DatabaseSync) {
         SELECT
           (SELECT COUNT(*) FROM accounts WHERE owner_id = ?) as accounts,
           (SELECT COUNT(*) FROM tasks WHERE owner_id = ? AND status = 'pending_approval') as awaitingApproval,
-          (SELECT COUNT(*) FROM tasks WHERE owner_id = ? AND status = 'completed') as completed
+          (SELECT COUNT(*) FROM tasks WHERE owner_id = ? AND status = 'completed') as completed,
+          (SELECT COUNT(*) FROM assistant_memories WHERE owner_id = ?) as memories
       `)
-      .get(ownerId, ownerId, ownerId) as { accounts: number; awaitingApproval: number; completed: number };
+      .get(ownerId, ownerId, ownerId, ownerId) as {
+      accounts: number;
+      awaitingApproval: number;
+      completed: number;
+      memories: number;
+    };
 
-    const contextSummary = `${counts.accounts} connected accounts, ${counts.awaitingApproval} tasks awaiting approval, ${counts.completed} completed tasks.`;
+    const contextSummary = `${counts.accounts} connected accounts, ${counts.awaitingApproval} tasks awaiting approval, ${counts.completed} completed tasks, ${counts.memories} saved Assistant Mind rules.`;
     const result = await runAssistantReasoning(db, ownerId, parsed.data.message, contextSummary);
     res.json(result);
   });
@@ -1782,6 +2021,671 @@ export function createApiRouter(db: DatabaseSync) {
       req.user!.id
     );
     res.json({ ok: true });
+  });
+
+  // Sync logged-in accounts from paired Android Execution APK OR Web Admin lineup
+  router.post('/devices/accounts/sync', (req: AuthedRequest, res) => {
+    const authHeader = req.headers.authorization;
+    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const deviceHeader = req.headers['x-device-token'] ? String(req.headers['x-device-token']).trim() : null;
+
+    let ownerId: string | null = null;
+    let sourceDeviceId: string | null = null;
+    let actor = 'apk_device';
+
+    const deviceToken = deviceHeader || (bearer?.startsWith('and_') ? bearer : null);
+    if (deviceToken) {
+      const dev = db
+        .prepare(`SELECT id, owner_id, device_name FROM device_registrations WHERE auth_token_hash = ?`)
+        .get(hashToken(deviceToken)) as { id: string; owner_id: string; device_name: string } | undefined;
+      if (!dev) return res.status(401).json({ error: 'Invalid Android device token' });
+      ownerId = dev.owner_id;
+      sourceDeviceId = dev.id;
+      actor = dev.device_name;
+      db.prepare(`UPDATE device_registrations SET status = 'online', last_seen_at = datetime('now') WHERE id = ?`).run(dev.id);
+    } else if (bearer) {
+      const row = db
+        .prepare(`
+          SELECT u.id, u.email
+          FROM user_sessions s
+          JOIN users u ON u.id = s.user_id
+          WHERE s.token_hash = ? AND datetime(s.expires_at) > datetime('now')
+        `)
+        .get(hashToken(bearer)) as { id: string; email: string } | undefined;
+      if (!row) return res.status(401).json({ error: 'Invalid session token' });
+      ownerId = row.id;
+      actor = row.email;
+    } else {
+      return res.status(401).json({ error: 'Authentication or device token required' });
+    }
+
+    const schema = z.object({
+      accounts: z
+        .array(
+          z.object({
+            platform: z.string().min(2).max(40),
+            username: z.string().min(2).max(80),
+            display_name: z.string().min(2).max(80).optional(),
+            login_status: z.enum(['logged_in', 'logged_out', 'attention_required']).optional().default('logged_in'),
+          })
+        )
+        .min(1)
+        .max(50),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Valid accounts array required', issues: parsed.error.issues });
+    }
+
+    const nowIso = new Date().toISOString();
+    let created = 0;
+    let updated = 0;
+
+    for (const item of parsed.data.accounts) {
+      const plat = item.platform.toLowerCase();
+      const normalizedUsername = item.username.startsWith('@') ? item.username : `@${item.username}`;
+      const existing = db
+        .prepare(`SELECT id FROM accounts WHERE owner_id = ? AND platform = ? AND username = ?`)
+        .get(ownerId, plat, normalizedUsername) as { id: string } | undefined;
+
+      if (existing) {
+        db.prepare(`
+          UPDATE accounts
+          SET display_name = COALESCE(?, display_name),
+              login_status = ?,
+              session_status = ?,
+              source_device_id = COALESCE(?, source_device_id),
+              last_activity_at = ?,
+              updated_at = datetime('now')
+          WHERE id = ?
+        `).run(
+          item.display_name || null,
+          item.login_status,
+          item.login_status === 'logged_in' ? 'active' : 'disconnected',
+          sourceDeviceId,
+          nowIso,
+          existing.id
+        );
+        updated += 1;
+      } else {
+        const maxNum = db
+          .prepare(`SELECT COALESCE(MAX(account_number), 0) as maxNum FROM accounts WHERE owner_id = ?`)
+          .get(ownerId) as { maxNum: number };
+        const nextNum = (maxNum?.maxNum || 0) + 1;
+        const accId = `account_${String(nextNum).padStart(2, '0')}_${generateToken(3)}`;
+        const displayName = item.display_name || `Account ${String(nextNum).padStart(2, '0')}`;
+
+        db.prepare(`
+          INSERT INTO accounts (id, owner_id, account_number, platform, username, display_name, login_status, session_status, source_device_id, last_activity_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          accId,
+          ownerId,
+          nextNum,
+          plat,
+          normalizedUsername,
+          displayName,
+          item.login_status,
+          item.login_status === 'logged_in' ? 'active' : 'disconnected',
+          sourceDeviceId,
+          nowIso
+        );
+
+        const partition = `persist:${accId}`;
+        db.prepare(`
+          INSERT INTO account_sessions (id, account_id, isolation_partition, encrypted_storage_vault, last_verified_at)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(
+          `sess_${accId}`,
+          accId,
+          partition,
+          encryptSecret(JSON.stringify({ partition, cookies: [], localStorage: { syncedFrom: actor }, createdAt: nowIso })),
+          nowIso
+        );
+
+        const defaultUrl = `https://workspace.internal/${plat}/${normalizedUsername.replace('@', '')}`;
+        db.prepare(`
+          INSERT INTO browser_contexts (id, account_id, worker_status, current_url, page_title, navigation_history_json, last_heartbeat_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          `ctx_${accId}`,
+          accId,
+          item.login_status === 'logged_in' ? 'ready' : 'idle',
+          defaultUrl,
+          `${displayName} Workspace`,
+          JSON.stringify([{ url: defaultUrl, title: `${displayName} Workspace`, timestamp: nowIso }]),
+          nowIso
+        );
+
+        db.prepare(`
+          INSERT INTO task_delivery_settings (account_id, mode, custom_delay_minutes, is_paused)
+          VALUES (?, 'immediately', 60, 0)
+        `).run(accId);
+        created += 1;
+      }
+    }
+
+    ensureProviderAccountLinks(db, ownerId);
+
+    if (created > 0) {
+      db.prepare(`
+        INSERT INTO notifications (id, user_id, type, title, message, related_entity_type, related_entity_id)
+        VALUES (?, ?, 'account_approval_required', 'New APK accounts waiting approval', ?, 'account', ?)
+      `).run(
+        `notif_${generateToken(6)}`,
+        ownerId,
+        `${created} logged-in account(s) synced from ${actor} and are pending provider approval in Task Providers.`,
+        sourceDeviceId || ownerId
+      );
+    }
+
+    cache.invalidatePrefix(`dashboard:${ownerId}`);
+    logAudit(db, ownerId, actor, 'accounts_synced', 'account', sourceDeviceId || ownerId, req.ip, {
+      created,
+      updated,
+    });
+    realtimeHub.broadcastToUser(ownerId, 'account:updated', { synced: created + updated });
+
+    const accounts = buildAccountRecords(db, ownerId);
+    res.status(200).json({ ok: true, created, updated, accounts });
+  });
+
+  // --- EXTERNAL TASK PROVIDERS (API KEY + ENDPOINT LINK BRIDGE) ---
+  router.get('/providers/analytics', requireAuth, (req: AuthedRequest, res) => {
+    const ownerId = req.user!.id;
+    const providerId = req.query.providerId && req.query.providerId !== 'all' ? String(req.query.providerId) : null;
+
+    const filterSql = providerId ? 'AND t.provider_id = ?' : 'AND t.provider_id IS NOT NULL';
+    const params: string[] = providerId ? [ownerId, providerId] : [ownerId];
+
+    const summaryRow = db
+      .prepare(`
+        SELECT
+          COUNT(*) as total_received,
+          SUM(CASE WHEN t.approval_status = 'approved' THEN 1 ELSE 0 END) as approved_count,
+          SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) as completed_count,
+          SUM(CASE WHEN t.status = 'rejected' THEN 1 ELSE 0 END) as rejected_count,
+          SUM(CASE WHEN t.status = 'skipped' THEN 1 ELSE 0 END) as skipped_count,
+          SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END) as failed_count,
+          SUM(CASE WHEN t.status IN ('new', 'pending_approval', 'approved', 'ready', 'in_progress', 'waiting_for_next_task') THEN 1 ELSE 0 END) as pending_count,
+          COALESCE(SUM(CASE WHEN t.status = 'completed' THEN t.reward_amount ELSE 0 END), 0) as total_earnings,
+          COALESCE(SUM(CASE WHEN t.status IN ('new', 'pending_approval', 'approved', 'ready', 'in_progress', 'waiting_for_next_task') THEN t.reward_amount ELSE 0 END), 0) as pending_earnings,
+          MAX(t.currency) as currency
+        FROM tasks t
+        WHERE t.owner_id = ? ${filterSql}
+      `)
+      .get(...params) as {
+      total_received: number;
+      approved_count: number;
+      completed_count: number;
+      rejected_count: number;
+      skipped_count: number;
+      failed_count: number;
+      pending_count: number;
+      total_earnings: number;
+      pending_earnings: number;
+      currency: string | null;
+    };
+
+    const perProvider = db
+      .prepare(`
+        SELECT
+          p.id as provider_id,
+          p.name as provider_name,
+          p.currency,
+          COUNT(t.id) as total_received,
+          SUM(CASE WHEN t.approval_status = 'approved' THEN 1 ELSE 0 END) as approved_count,
+          SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) as completed_count,
+          SUM(CASE WHEN t.status = 'rejected' THEN 1 ELSE 0 END) as rejected_count,
+          SUM(CASE WHEN t.status = 'skipped' THEN 1 ELSE 0 END) as skipped_count,
+          COALESCE(SUM(CASE WHEN t.status = 'completed' THEN t.reward_amount ELSE 0 END), 0) as total_earnings
+        FROM task_providers p
+        LEFT JOIN tasks t ON t.provider_id = p.id
+        WHERE p.owner_id = ?
+        GROUP BY p.id
+        ORDER BY p.created_at DESC
+      `)
+      .all(ownerId) as TaskProviderAnalytics['perProvider'];
+
+    const joinTaskFilter = providerId ? 't.provider_id = ?' : 't.provider_id IS NOT NULL';
+    const accParams: string[] = providerId ? [providerId, ownerId] : [ownerId];
+    const perAccount = db
+      .prepare(`
+        SELECT
+          a.id as account_id,
+          a.account_number,
+          a.username,
+          COALESCE(a.display_name, 'Account 0' || a.account_number) as display_name,
+          a.platform,
+          a.login_status,
+          COUNT(t.id) as received,
+          SUM(CASE WHEN t.approval_status = 'approved' THEN 1 ELSE 0 END) as approved,
+          SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) as completed,
+          SUM(CASE WHEN t.status = 'rejected' THEN 1 ELSE 0 END) as rejected,
+          SUM(CASE WHEN t.status = 'skipped' THEN 1 ELSE 0 END) as skipped,
+          COALESCE(SUM(CASE WHEN t.status = 'completed' THEN t.reward_amount ELSE 0 END), 0) as earnings
+        FROM accounts a
+        LEFT JOIN tasks t ON t.account_id = a.id AND ${joinTaskFilter}
+        WHERE a.owner_id = ?
+        GROUP BY a.id
+        ORDER BY a.account_number ASC
+      `)
+      .all(...accParams) as TaskProviderAnalytics['perAccount'];
+
+    const recentTasks = db
+      .prepare(`
+        SELECT t.*, a.account_number, a.username, p.name as provider_name
+        FROM tasks t
+        JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN task_providers p ON p.id = t.provider_id
+        WHERE t.owner_id = ? ${filterSql}
+        ORDER BY t.received_at DESC
+        LIMIT 30
+      `)
+      .all(...params);
+
+    const analytics: TaskProviderAnalytics = {
+      summary: {
+        total_received: summaryRow.total_received || 0,
+        approved_count: summaryRow.approved_count || 0,
+        completed_count: summaryRow.completed_count || 0,
+        rejected_count: summaryRow.rejected_count || 0,
+        skipped_count: summaryRow.skipped_count || 0,
+        failed_count: summaryRow.failed_count || 0,
+        pending_count: summaryRow.pending_count || 0,
+        total_earnings: Number((summaryRow.total_earnings || 0).toFixed(2)),
+        pending_earnings: Number((summaryRow.pending_earnings || 0).toFixed(2)),
+        currency: summaryRow.currency || perProvider[0]?.currency || 'BDT',
+      },
+      perProvider: perProvider.map((p) => ({
+        ...p,
+        total_received: p.total_received || 0,
+        approved_count: p.approved_count || 0,
+        completed_count: p.completed_count || 0,
+        rejected_count: p.rejected_count || 0,
+        skipped_count: p.skipped_count || 0,
+        total_earnings: Number((p.total_earnings || 0).toFixed(2)),
+      })),
+      perAccount: perAccount.map((a) => ({
+        ...a,
+        received: a.received || 0,
+        approved: a.approved || 0,
+        completed: a.completed || 0,
+        rejected: a.rejected || 0,
+        skipped: a.skipped || 0,
+        earnings: Number((a.earnings || 0).toFixed(2)),
+      })),
+      recentTasks: recentTasks as unknown as TaskProviderAnalytics['recentTasks'],
+    };
+
+    res.json(analytics);
+  });
+
+  router.get('/providers', requireAuth, (req: AuthedRequest, res) => {
+    const rows = db
+      .prepare(`
+        SELECT id, name, api_base_url, account_sync_url, api_key_masked, auth_header_name, currency, default_reward,
+               auto_fetch_next, enabled, last_sync_at, last_sync_status, last_error, created_at
+        FROM task_providers
+        WHERE owner_id = ?
+        ORDER BY created_at DESC
+      `)
+      .all(req.user!.id) as Array<{
+      id: string;
+      name: string;
+      api_base_url: string;
+      account_sync_url: string | null;
+      api_key_masked: string;
+      auth_header_name: 'X-API-Key' | 'Authorization';
+      currency: string;
+      default_reward: number;
+      auto_fetch_next: number;
+      enabled: number;
+      last_sync_at: string | null;
+      last_sync_status: string | null;
+      last_error: string | null;
+      created_at: string;
+    }>;
+
+    res.json({
+      providers: rows.map((p) => ({
+        ...p,
+        auto_fetch_next: p.auto_fetch_next === 1,
+        enabled: p.enabled === 1,
+      })),
+    });
+  });
+
+  router.post('/providers', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      name: z.string().min(2).max(100),
+      api_base_url: z.string().url().max(1024),
+      account_sync_url: z.string().url().max(1024).optional().nullable().or(z.literal('')),
+      api_key: z.string().min(4).max(512),
+      auth_header_name: z.enum(['X-API-Key', 'Authorization']).optional().default('X-API-Key'),
+      currency: z.string().min(2).max(10).optional().default('BDT'),
+      default_reward: z.number().min(0).max(100_000).optional().default(0),
+      auto_fetch_next: z.boolean().optional().default(true),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Valid provider name, HTTPS/HTTP endpoint URL, and API key are required' });
+    }
+
+    const normalizedSyncUrl = parsed.data.account_sync_url ? parsed.data.account_sync_url.trim() : null;
+
+    if (process.env.ALLOW_LOCAL_PROVIDER_TEST !== 'true') {
+      const urlCheck = await validateSafeExternalUrl(parsed.data.api_base_url);
+      if (!urlCheck.ok) {
+        return res.status(400).json({ error: urlCheck.reason || 'External provider URL is not allowed' });
+      }
+      if (normalizedSyncUrl) {
+        const syncCheck = await validateSafeExternalUrl(normalizedSyncUrl);
+        if (!syncCheck.ok) {
+          return res.status(400).json({ error: syncCheck.reason || 'External account sync URL is not allowed' });
+        }
+      }
+    }
+
+    const ownerId = req.user!.id;
+    const providerId = `prv_${generateToken(8)}`;
+    const masked = maskApiKey(parsed.data.api_key);
+    const encrypted = encryptSecret(parsed.data.api_key.trim());
+
+    db.prepare(`
+      INSERT INTO task_providers (id, owner_id, name, api_base_url, account_sync_url, api_key_encrypted, api_key_masked, auth_header_name, currency, default_reward, auto_fetch_next, enabled)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `).run(
+      providerId,
+      ownerId,
+      parsed.data.name.trim(),
+      parsed.data.api_base_url.trim(),
+      normalizedSyncUrl,
+      encrypted,
+      masked,
+      parsed.data.auth_header_name,
+      parsed.data.currency.toUpperCase(),
+      parsed.data.default_reward,
+      parsed.data.auto_fetch_next ? 1 : 0
+    );
+
+    ensureProviderAccountLinks(db, ownerId, providerId);
+
+    const connection = await testProviderConnection(db, ownerId, providerId).catch((err) => ({
+      connected: false,
+      status: 'disconnected' as const,
+      httpStatus: null,
+      reason: err instanceof Error ? err.message : 'Initial connection verification failed',
+      checkedAt: new Date().toISOString(),
+    }));
+
+    logAudit(db, ownerId, req.user!.email, 'task_provider_connected', 'provider', providerId, req.ip, {
+      name: parsed.data.name,
+      api_base_url: parsed.data.api_base_url,
+      account_sync_url: normalizedSyncUrl,
+      connectionStatus: connection.status,
+    });
+
+    const saved = db
+      .prepare(
+        `SELECT last_sync_at, last_sync_status, last_error, created_at FROM task_providers WHERE id = ? AND owner_id = ?`
+      )
+      .get(providerId, ownerId) as
+      | { last_sync_at: string | null; last_sync_status: string | null; last_error: string | null; created_at: string }
+      | undefined;
+
+    res.status(201).json({
+      provider: {
+        id: providerId,
+        name: parsed.data.name.trim(),
+        api_base_url: parsed.data.api_base_url.trim(),
+        account_sync_url: normalizedSyncUrl,
+        api_key_masked: masked,
+        auth_header_name: parsed.data.auth_header_name,
+        currency: parsed.data.currency.toUpperCase(),
+        default_reward: parsed.data.default_reward,
+        auto_fetch_next: parsed.data.auto_fetch_next,
+        enabled: true,
+        last_sync_at: saved?.last_sync_at || connection.checkedAt,
+        last_sync_status: saved?.last_sync_status || connection.status,
+        last_error: saved?.last_error ?? connection.reason,
+        created_at: saved?.created_at || new Date().toISOString(),
+      },
+      connection,
+    });
+  });
+
+  router.put('/providers/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      name: z.string().min(2).max(100).optional(),
+      api_base_url: z.string().url().max(1024).optional(),
+      account_sync_url: z.string().url().max(1024).optional().nullable().or(z.literal('')),
+      api_key: z.string().min(4).max(512).optional(),
+      auth_header_name: z.enum(['X-API-Key', 'Authorization']).optional(),
+      currency: z.string().min(2).max(10).optional(),
+      default_reward: z.number().min(0).max(100_000).optional(),
+      auto_fetch_next: z.boolean().optional(),
+      enabled: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid provider settings' });
+    }
+
+    const ownerId = req.user!.id;
+    const providerId = String(req.params.id);
+    const existing = db
+      .prepare(`SELECT id, account_sync_url FROM task_providers WHERE id = ? AND owner_id = ?`)
+      .get(providerId, ownerId) as { id: string; account_sync_url: string | null } | undefined;
+    if (!existing) return res.status(404).json({ error: 'Provider not found' });
+
+    const hasSyncUrlUpdate = parsed.data.account_sync_url !== undefined;
+    const nextSyncUrl = hasSyncUrlUpdate
+      ? parsed.data.account_sync_url
+        ? parsed.data.account_sync_url.trim()
+        : null
+      : existing.account_sync_url;
+
+    if (process.env.ALLOW_LOCAL_PROVIDER_TEST !== 'true') {
+      if (parsed.data.api_base_url) {
+        const check = await validateSafeExternalUrl(parsed.data.api_base_url);
+        if (!check.ok) return res.status(400).json({ error: check.reason || 'External provider URL blocked' });
+      }
+      if (hasSyncUrlUpdate && nextSyncUrl) {
+        const syncCheck = await validateSafeExternalUrl(nextSyncUrl);
+        if (!syncCheck.ok) return res.status(400).json({ error: syncCheck.reason || 'Account sync URL blocked' });
+      }
+    }
+
+    const newEncrypted = parsed.data.api_key ? encryptSecret(parsed.data.api_key.trim()) : null;
+    const newMasked = parsed.data.api_key ? maskApiKey(parsed.data.api_key) : null;
+
+    db.prepare(`
+      UPDATE task_providers
+      SET name = COALESCE(?, name),
+          api_base_url = COALESCE(?, api_base_url),
+          account_sync_url = ?,
+          api_key_encrypted = COALESCE(?, api_key_encrypted),
+          api_key_masked = COALESCE(?, api_key_masked),
+          auth_header_name = COALESCE(?, auth_header_name),
+          currency = COALESCE(?, currency),
+          default_reward = COALESCE(?, default_reward),
+          auto_fetch_next = COALESCE(?, auto_fetch_next),
+          enabled = COALESCE(?, enabled),
+          updated_at = datetime('now')
+      WHERE id = ? AND owner_id = ?
+    `).run(
+      parsed.data.name ?? null,
+      parsed.data.api_base_url ?? null,
+      nextSyncUrl,
+      newEncrypted,
+      newMasked,
+      parsed.data.auth_header_name ?? null,
+      parsed.data.currency ? parsed.data.currency.toUpperCase() : null,
+      parsed.data.default_reward ?? null,
+      parsed.data.auto_fetch_next === undefined ? null : parsed.data.auto_fetch_next ? 1 : 0,
+      parsed.data.enabled === undefined ? null : parsed.data.enabled ? 1 : 0,
+      providerId,
+      ownerId
+    );
+
+    const currentRow = db
+      .prepare(`SELECT enabled FROM task_providers WHERE id = ? AND owner_id = ?`)
+      .get(providerId, ownerId) as { enabled: number } | undefined;
+
+    let connection = null;
+    if (currentRow?.enabled === 0) {
+      const checkedAt = new Date().toISOString();
+      const pauseReason = 'Provider connection is paused by owner';
+      db.prepare(`
+        UPDATE task_providers
+        SET last_sync_at = ?, last_sync_status = 'disconnected', last_error = ?, updated_at = datetime('now')
+        WHERE id = ? AND owner_id = ?
+      `).run(checkedAt, pauseReason, providerId, ownerId);
+      connection = { connected: false, status: 'disconnected', httpStatus: null, reason: pauseReason, checkedAt };
+    } else if (
+      parsed.data.enabled === true ||
+      parsed.data.api_key !== undefined ||
+      parsed.data.api_base_url !== undefined ||
+      parsed.data.auth_header_name !== undefined
+    ) {
+      connection = await testProviderConnection(db, ownerId, providerId).catch(() => null);
+    }
+
+    logAudit(db, ownerId, req.user!.email, 'task_provider_updated', 'provider', providerId, req.ip);
+    res.json({ ok: true, connection });
+  });
+
+  router.post('/providers/:id/test-connection', requireAuth, async (req: AuthedRequest, res) => {
+    const ownerId = req.user!.id;
+    const providerId = String(req.params.id);
+    const exists = db.prepare(`SELECT id FROM task_providers WHERE id = ? AND owner_id = ?`).get(providerId, ownerId);
+    if (!exists) return res.status(404).json({ error: 'Provider not found' });
+
+    try {
+      const result = await testProviderConnection(db, ownerId, providerId);
+      logAudit(db, ownerId, req.user!.email, 'provider_connection_tested', 'provider', providerId, req.ip, {
+        status: result.status,
+        httpStatus: result.httpStatus,
+        reason: result.reason,
+      });
+      res.json({ ok: result.connected, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Connection verification failed' });
+    }
+  });
+
+  router.delete('/providers/:id', requireAuth, (req: AuthedRequest, res) => {
+    const resDel = db
+      .prepare(`DELETE FROM task_providers WHERE id = ? AND owner_id = ?`)
+      .run(String(req.params.id), req.user!.id);
+    if (resDel.changes === 0) return res.status(404).json({ error: 'Provider not found' });
+    logAudit(db, req.user!.id, req.user!.email, 'task_provider_deleted', 'provider', String(req.params.id), req.ip);
+    res.json({ ok: true });
+  });
+
+  router.get('/providers/:id/accounts', requireAuth, (req: AuthedRequest, res) => {
+    const ownerId = req.user!.id;
+    const providerId = String(req.params.id);
+    const prov = db.prepare(`SELECT id FROM task_providers WHERE id = ? AND owner_id = ?`).get(providerId, ownerId);
+    if (!prov) return res.status(404).json({ error: 'Provider not found' });
+
+    ensureProviderAccountLinks(db, ownerId, providerId);
+
+    const rows = db
+      .prepare(`
+        SELECT pa.id, pa.provider_id, p.name as provider_name, pa.account_id, a.account_number,
+               a.username, COALESCE(a.display_name, 'Account 0' || a.account_number) as display_name,
+               a.platform, a.login_status, COALESCE(s.isolation_partition, 'persist:' || a.id) as isolation_partition,
+               pa.approval_status, pa.provider_sync_status, pa.external_account_ref,
+               pa.last_synced_at, pa.last_error, pa.approved_at
+        FROM provider_accounts pa
+        JOIN task_providers p ON p.id = pa.provider_id
+        JOIN accounts a ON a.id = pa.account_id
+        LEFT JOIN account_sessions s ON s.account_id = a.id
+        WHERE pa.owner_id = ? AND pa.provider_id = ?
+        ORDER BY a.account_number ASC
+      `)
+      .all(ownerId, providerId);
+
+    res.json({ accounts: rows });
+  });
+
+  router.post('/providers/:id/accounts/:accountId/approve', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({ manual_confirm: z.boolean().optional().default(false) });
+    const parsed = schema.safeParse(req.body || {});
+    const ownerId = req.user!.id;
+    const providerId = String(req.params.id);
+    const accountId = String(req.params.accountId);
+
+    try {
+      const result = await approveAndSyncAccountToProvider(db, ownerId, providerId, accountId, {
+        approvedBy: req.user!.email,
+        manualConfirm: parsed.success ? parsed.data.manual_confirm : false,
+      });
+      logAudit(db, ownerId, req.user!.email, 'provider_account_approved', 'provider_account', accountId, req.ip, {
+        providerId,
+        ...result,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Approval failed' });
+    }
+  });
+
+  router.post('/providers/:id/accounts/:accountId/reject', requireAuth, (req: AuthedRequest, res) => {
+    const ownerId = req.user!.id;
+    const providerId = String(req.params.id);
+    const accountId = String(req.params.accountId);
+
+    ensureProviderAccountLinks(db, ownerId, providerId);
+    const updated = db
+      .prepare(`
+        UPDATE provider_accounts
+        SET approval_status = 'rejected',
+            provider_sync_status = 'unlinked',
+            last_error = NULL,
+            updated_at = datetime('now')
+        WHERE owner_id = ? AND provider_id = ? AND account_id = ?
+      `)
+      .run(ownerId, providerId, accountId);
+
+    if (updated.changes === 0) return res.status(404).json({ error: 'Provider account mapping not found' });
+
+    logAudit(db, ownerId, req.user!.email, 'provider_account_rejected', 'provider_account', accountId, req.ip, {
+      providerId,
+    });
+    realtimeHub.broadcastToUser(ownerId, 'provider:account_updated', {
+      providerId,
+      accountId,
+      approval_status: 'rejected',
+      provider_sync_status: 'unlinked',
+    });
+
+    res.json({ ok: true, approval_status: 'rejected' });
+  });
+
+  router.post('/providers/:id/pull', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      account_id: z.string().optional(),
+      simulate: z.boolean().optional().default(false),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    try {
+      const result = await pullTasksFromProvider(db, req.user!.id, String(req.params.id), {
+        accountId: parsed.success ? parsed.data.account_id : undefined,
+        simulate: parsed.success ? parsed.data.simulate : false,
+      });
+      logAudit(db, req.user!.id, req.user!.email, 'task_provider_pulled', 'provider', String(req.params.id), req.ip, {
+        pulled: result.pulled,
+        simulate: parsed.success ? parsed.data.simulate : false,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not fetch tasks from provider' });
+    }
   });
 
   // --- CONNECTOR HUB (UPSTREAM PROVIDER <-> ADMIN HUB <-> EXECUTION APK) ---
@@ -1895,14 +2799,18 @@ export function createApiRouter(db: DatabaseSync) {
 
   // --- FULL SOURCE CODE ZIP EXPORT ---
   router.get('/export-source.zip', requireAuth, (req: AuthedRequest, res) => {
-    const buffer = buildSourceArchiveBuffer(process.cwd());
-    logAudit(db, req.user!.id, req.user!.email, 'source_archive_downloaded', 'system', null, req.ip, {
-      bytes: buffer.length,
-    });
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename="ai-automation-platform-source.zip"');
-    res.setHeader('Content-Length', String(buffer.length));
-    res.send(buffer);
+    try {
+      const buffer = buildSourceArchiveBuffer(process.cwd());
+      logAudit(db, req.user!.id, req.user!.email, 'source_archive_downloaded', 'system', null, req.ip, {
+        bytes: buffer.length,
+      });
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="ai-automation-platform-source.zip"');
+      res.setHeader('Content-Length', String(buffer.length));
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to package source archive' });
+    }
   });
 
   // --- SECURITY & AUDIT LOGS ---
@@ -1932,12 +2840,18 @@ export function createApiRouter(db: DatabaseSync) {
         '/api/webhooks/tasks/batch': { post: { summary: 'Concurrent multi-account task intake' } },
         '/api/tasks': { get: { summary: 'Paginated multi-account task list' } },
         '/api/tasks/{id}/approve': { post: { summary: 'Approve task for workspace execution' } },
-        '/api/tasks/{id}/complete': { post: { summary: 'Confirm auditable task completion and schedule next window' } },
+        '/api/tasks/{id}/complete': { post: { summary: 'Confirm auditable task completion and auto-fetch next provider task' } },
+        '/api/tasks/{id}/skip': { post: { summary: 'Skip task and optionally auto-fetch replacement task from linked provider' } },
+        '/api/providers': { get: { summary: 'List connected external provider APIs (masked keys)' }, post: { summary: 'Connect external task provider link & API key' } },
+        '/api/providers/{id}/test-connection': { post: { summary: 'Verify live API key & endpoint connectivity and return disconnect reason' } },
+        '/api/providers/{id}/pull': { post: { summary: 'Pull distinct per-account tasks for logged-in accounts' } },
+        '/api/providers/analytics': { get: { summary: 'Per-API-key task metrics, skip/reject counts, and earnings breakdown' } },
         '/api/permissions': { get: { summary: 'List 3-level permission policies' }, put: { summary: 'Update & validate policy' } },
         '/api/permissions/emergency-stop': { post: { summary: 'Engage or clear global emergency stop' } },
         '/api/training/sessions': { post: { summary: 'Start live screen & voice training session' } },
         '/api/workflows/import': { post: { summary: 'Validate & import versioned workflow JSON package' } },
         '/api/devices/register': { post: { summary: 'Register Android companion APK device' } },
+        '/api/devices/accounts/sync': { post: { summary: 'Sync logged-in multi-account lineup from Android Execution APK' } },
       },
     });
   });

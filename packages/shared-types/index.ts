@@ -9,6 +9,7 @@ export type TaskStatus =
   | 'in_progress'
   | 'completed'
   | 'rejected'
+  | 'skipped'
   | 'failed'
   | 'cancelled'
   | 'waiting_for_next_task';
@@ -37,6 +38,7 @@ export interface AccountRecord {
   profile_image: string | null;
   login_status: AccountLoginStatus;
   session_status: AccountSessionStatus;
+  isolation_partition?: string;
   last_activity_at: string | null;
   delivery_mode: DeliveryMode;
   custom_delay_minutes: number;
@@ -46,8 +48,10 @@ export interface AccountRecord {
     total: number;
     completed: number;
     rejected: number;
+    skipped?: number;
     failed: number;
     pending: number;
+    total_earnings?: number;
     completion_rate: number;
     rejection_rate: number;
     last_task_received: string | null;
@@ -58,9 +62,12 @@ export interface AccountRecord {
 export interface TaskRecord {
   id: string;
   external_task_id: string | null;
+  provider_id?: string | null;
+  provider_name?: string | null;
   account_id: string;
   account_number?: number;
   username?: string;
+  isolation_partition?: string;
   platform: string;
   title: string;
   description: string;
@@ -68,11 +75,90 @@ export interface TaskRecord {
   task_type: string;
   status: TaskStatus;
   approval_status: ApprovalStatus;
+  reward_amount?: number;
+  currency?: string;
   scheduled_for: string | null;
   received_at: string;
   completed_at: string | null;
   failure_reason: string | null;
   metadata_json: string;
+}
+
+export interface TaskProviderConfig {
+  id: string;
+  name: string;
+  api_base_url: string;
+  account_sync_url?: string | null;
+  api_key_masked: string;
+  auth_header_name: 'X-API-Key' | 'Authorization';
+  currency: string;
+  default_reward: number;
+  auto_fetch_next: boolean;
+  enabled: boolean;
+  last_sync_at: string | null;
+  last_sync_status: string | null;
+  last_error: string | null;
+  created_at: string;
+}
+
+export interface ProviderAccountLink {
+  id: string;
+  provider_id: string;
+  provider_name: string;
+  account_id: string;
+  account_number: number;
+  username: string;
+  display_name: string;
+  platform: string;
+  login_status: AccountLoginStatus;
+  isolation_partition: string;
+  approval_status: 'pending' | 'approved' | 'rejected';
+  provider_sync_status: 'unlinked' | 'synced' | 'failed';
+  external_account_ref: string | null;
+  last_synced_at: string | null;
+  last_error: string | null;
+  approved_at: string | null;
+}
+
+export interface TaskProviderAnalytics {
+  summary: {
+    total_received: number;
+    approved_count: number;
+    completed_count: number;
+    rejected_count: number;
+    skipped_count: number;
+    failed_count: number;
+    pending_count: number;
+    total_earnings: number;
+    pending_earnings: number;
+    currency: string;
+  };
+  perProvider: Array<{
+    provider_id: string;
+    provider_name: string;
+    currency: string;
+    total_received: number;
+    approved_count: number;
+    completed_count: number;
+    rejected_count: number;
+    skipped_count: number;
+    total_earnings: number;
+  }>;
+  perAccount: Array<{
+    account_id: string;
+    account_number: number;
+    username: string;
+    display_name: string;
+    platform: string;
+    login_status: AccountLoginStatus;
+    received: number;
+    approved: number;
+    completed: number;
+    rejected: number;
+    skipped: number;
+    earnings: number;
+  }>;
+  recentTasks: TaskRecord[];
 }
 
 export interface WorkflowStep {
