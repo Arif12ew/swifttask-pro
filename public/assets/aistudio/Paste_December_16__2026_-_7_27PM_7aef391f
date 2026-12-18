@@ -1,0 +1,1402 @@
+# MASTER DEVELOPMENT PROMPT
+# PROJECT: AI AUTOMATION PLATFORM
+## Cloud-Based Multi-Account Management, Universal Training & Android AI Assistant
+
+You are an expert Senior Full-Stack Software Architect, UI/UX Designer, Backend Engineer, Android Developer, AI Systems Engineer, Database Architect, and DevOps Engineer.
+
+Your task is to design and build a complete, premium-quality, responsive AI Automation Platform based on the requirements below.
+
+This is a real software development project, not just a UI prototype.
+
+You must build a functional application with a real frontend, backend, database, authentication, account management, task management, permission system, training management, workflow engine, and Android companion application architecture.
+
+Do not omit features, replace functional requirements with decorative UI, or create buttons that do nothing.
+
+---
+
+# 1. PROJECT VISION
+
+Build a private, cloud-based AI Automation Platform that allows the owner to:
+
+- Manage multiple social media accounts from one centralized web application.
+- Maintain separate login sessions and workspaces for individual accounts.
+- Open and use supported social media websites inside the platform's own workspace.
+- Receive tasks automatically from an external task management tool.
+- Assign multiple tasks to multiple accounts simultaneously.
+- Monitor completed, pending, rejected, failed, and active tasks.
+- Train an AI assistant using live screen observation and voice instructions.
+- Create, edit, upload, download, version, and manage reusable training workflows.
+- Control every permitted automation action through a manually editable Permission Center.
+- Use a floating AI assistant on Android.
+- Operate the platform from both desktop and mobile devices.
+
+The system must be designed primarily for personal and authorized use.
+
+The main product consists of two connected components:
+
+A. Cloud Web Admin Platform.
+
+B. Native Android AI Assistant APK.
+
+Both components communicate with the same secure backend and database.
+
+IMPORTANT: A separate Private Social Playground will be developed as another independent project in the future. Do not build it as part of this project. Do not create its database, backend, social feed, profiles, posts, reels, or social interaction system in this development phase.
+
+The main platform must be completed and deployed before development of that separate project begins.
+
+---
+
+# 2. REFERENCE DESIGN IMAGES — STRICT DESIGN REQUIREMENTS
+
+I will upload TWO reference images.
+
+Use them as the primary visual design references.
+
+REFERENCE IMAGE 1:
+The first image is the mobile application reference.
+
+Use its mobile screen layouts, black-and-white design language, account management screens, dashboard cards, task details, training center, permission center, and AI assistant interaction patterns.
+
+REFERENCE IMAGE 2:
+The second image contains the desktop dashboard and mobile interface.
+
+Use its desktop layout, sidebar navigation, large dashboard, analytics charts, account performance section, task center, training management, permission editor, and overall desktop composition.
+
+IMPORTANT DESIGN RULES:
+
+- Mobile interface must follow Reference Image 1.
+- Desktop interface must follow the desktop layout in Reference Image 2.
+- Do not simply stretch the mobile interface to desktop.
+- Do not simply shrink the desktop interface to mobile.
+- Design separate responsive layouts for both screen sizes.
+- Preserve the visual identity of both references.
+- Improve spacing, typography, alignment, readability, and interaction quality without changing the intended design direction.
+
+VISUAL STYLE:
+
+- Premium monochrome design.
+- Deep black, charcoal, white, soft grey, and subtle silver.
+- Restrained blue or green only for meaningful status indicators.
+- Premium glass-like surfaces where appropriate.
+- Smooth, elegant curves.
+- Large rounded corners.
+- Soft shadows.
+- Clean typography.
+- Professional Lucide-style icons.
+- Absolutely NO emojis anywhere in the application.
+- Avoid excessive gradients and colorful decorative elements.
+- Avoid cluttered interfaces.
+- Avoid excessive cards, unnecessary borders, and inconsistent spacing.
+
+The application should look like a premium professional SaaS product.
+
+Use a consistent design system with reusable components, design tokens, typography scales, spacing rules, radii, and responsive breakpoints.
+
+---
+
+# 3. RESPONSIVE APPLICATION STRUCTURE
+
+The web application must support:
+
+- Android mobile browsers.
+- iPhone browsers.
+- Tablets.
+- Laptops.
+- Desktop monitors.
+
+Desktop layout:
+
+- Dark left navigation sidebar.
+- Main content workspace.
+- Search bar.
+- Notification center.
+- User profile.
+- Dashboard analytics.
+- Account performance.
+- Task management.
+- Training management.
+- Permission management.
+
+Mobile layout:
+
+- Compact top navigation.
+- Bottom navigation.
+- Responsive cards.
+- Collapsible sections.
+- Mobile-friendly tables.
+- Touch-friendly buttons.
+- Compact floating AI assistant.
+- No horizontal overflow.
+
+The UI must be fully responsive and usable on small Android screens.
+
+---
+
+# 4. MAIN NAVIGATION
+
+Create these primary sections:
+
+1. Dashboard
+2. Account Center
+3. Task Center
+4. Training Center
+5. Permission Center
+6. Analytics & Reports
+7. Training Library
+8. Notifications
+9. AI Assistant
+10. Settings
+11. Security & Activity Logs
+
+Use a clean and intuitive navigation system.
+
+---
+
+# 5. DASHBOARD
+
+Create a premium dashboard showing real-time system information.
+
+Top summary cards:
+
+- Total Accounts
+- Active Accounts
+- Total Tasks
+- Completed Tasks
+- Pending Tasks
+- Rejected Tasks
+- Failed Tasks
+- Tasks Awaiting Approval
+
+Account performance section:
+
+Display individual account performance.
+
+For each account show:
+
+- Account Number
+- Platform
+- Username
+- Login Status
+- Session Status
+- Total Assigned Tasks
+- Completed Tasks
+- Rejected Tasks
+- Failed Tasks
+- Pending Tasks
+- Last Activity
+- Completion Rate
+
+Analytics:
+
+- Daily task completion.
+- Weekly performance.
+- Monthly performance.
+- Account-wise comparison.
+- Completed vs rejected tasks.
+- Task delivery timeline.
+- Task success rate.
+
+Add filters:
+
+- Today
+- Yesterday
+- Last 7 Days
+- Last 30 Days
+- Custom Date Range
+
+All dashboard statistics must come from actual database records.
+
+Do not use permanently hardcoded demo numbers in the production interface.
+
+---
+
+# 6. ACCOUNT CENTER — CRITICAL REQUIREMENT
+
+This is one of the most important parts of the entire platform.
+
+The owner may currently have two Instagram accounts but must be able to add many more accounts in the future.
+
+Create a dedicated Account Center.
+
+Each account must have:
+
+- Unique Account ID.
+- Account Number.
+- Platform Name.
+- Username.
+- Profile Image.
+- Login Status.
+- Session Status.
+- Account-specific Browser Session.
+- Task Statistics.
+- Activity History.
+- Permission Policy.
+- Logout Option.
+- Reconnect Option.
+- Remove Account Option.
+
+Example:
+
+Account 01 — @username_one
+
+Account 02 — @username_two
+
+Account 03 — @username_three
+
+Every account must have isolated session storage.
+
+One account must never accidentally use another account's login session.
+
+## 6.1 Embedded Account Workspace
+
+VERY IMPORTANT:
+
+When I select Account 01, its workspace must open INSIDE OUR OWN WEB APPLICATION.
+
+Do not redirect the user to:
+
+- The native Instagram application.
+- An external browser tab.
+- A separate standalone website window.
+
+The intended experience is similar to an integrated browser workspace inside our platform.
+
+Each account should have:
+
+- Its own browser context.
+- Its own cookies and storage.
+- Its own authenticated session, where supported.
+- Its own visible browsing area.
+- Its own navigation history.
+- Its own login and logout controls.
+
+When an incoming task belongs to Account 01, its URL must open in Account 01's workspace, not Account 02 or another account.
+
+When an incoming task belongs to Account 02, its URL must open in Account 02's workspace.
+
+The account selection, session identification, and task-to-account mapping must be enforced by the backend.
+
+## 6.2 Embedded Browser Technical Requirements
+
+Do not assume Instagram or other third-party websites can be loaded inside an ordinary iframe.
+
+Investigate real browser integration options.
+
+Evaluate:
+
+- Cloud-hosted isolated browser contexts.
+- Secure browser streaming or remote browser rendering.
+- A suitable embedded browser implementation.
+- Android WebView where technically appropriate.
+- Platform login and cookie restrictions.
+
+Do not bypass security protections or steal session cookies.
+
+Do not fake successful login states.
+
+If a platform blocks embedding or automated browser access, clearly report the limitation and implement the closest compliant alternative while keeping the account workspace inside our application as far as technically possible.
+
+Provide an integration test before claiming this feature is complete.
+
+## 6.3 Account-wise Statistics
+
+For every account, display:
+
+- Total tasks assigned.
+- Total tasks completed.
+- Total tasks rejected.
+- Total tasks failed.
+- Total tasks pending.
+- Completion percentage.
+- Rejection percentage.
+- Last task received.
+- Last task completed.
+- Next expected task.
+
+Provide a detailed account activity history.
+
+---
+
+# 7. EXTERNAL TASK INTEGRATION
+
+The platform must accept tasks from another external task management tool.
+
+Build an External Task Integration module.
+
+Support:
+
+- Secure Webhook API.
+- REST API.
+- API authentication.
+- External Task ID.
+- Idempotency protection.
+- Task validation.
+- Duplicate task detection.
+- Delivery logs.
+- Retry handling.
+- Integration status.
+
+Each incoming task may contain:
+
+- External Task ID.
+- Platform.
+- Target Account ID.
+- Target URL.
+- Task Title.
+- Task Description.
+- Task Type.
+- Scheduled Delivery Information.
+- Additional Metadata.
+
+Example payload:
+
+{
+  "external_task_id": "task_1001",
+  "platform": "instagram",
+  "account_id": "account_01",
+  "url": "https://example.com/content",
+  "title": "Review assigned content",
+  "description": "Open the specified content and review it",
+  "task_type": "manual_review"
+}
+
+The example is illustrative. Implement a validated schema rather than assuming this exact external format is guaranteed.
+
+Each task must automatically appear in the correct account's Task Center.
+
+The task must be associated with the exact account specified by the external tool.
+
+Do not assign a task to an arbitrary account.
+
+---
+
+# 8. MULTI-ACCOUNT MULTI-TASK SYSTEM
+
+CRITICAL REQUIREMENT:
+
+The system must support simultaneous task assignment across multiple accounts.
+
+Example:
+
+If five accounts are connected, the external tool may send five different tasks at the same time.
+
+Account 01 receives Task A.
+
+Account 02 receives Task B.
+
+Account 03 receives Task C.
+
+Account 04 receives Task D.
+
+Account 05 receives Task E.
+
+All five tasks must appear immediately in their respective account workspaces.
+
+Do not implement a serial assignment model that waits for Account 01 to finish before assigning a task to Account 02.
+
+Implement:
+
+- Concurrent task intake.
+- Independent account task queues.
+- Independent task statuses.
+- Account-specific task histories.
+- Independent approval states.
+- Concurrent task preparation.
+- Task-to-account isolation.
+
+IMPORTANT:
+
+Concurrent assignment does not mean one Android screen can display or manually operate five workspaces simultaneously.
+
+The owner may switch between workspaces and perform manual actions.
+
+The cloud system can prepare multiple isolated browser sessions independently where supported.
+
+---
+
+# 9. AUTOMATIC NEXT-TASK DELIVERY AND SCHEDULING
+
+This is another critical requirement.
+
+After a task is completed, another task may arrive from the external tool.
+
+The timing is not fixed.
+
+The next task may arrive:
+
+- Immediately after completion.
+- After 1 day.
+- After 2 days.
+- After 3 days.
+- After a custom delay.
+- At a specific scheduled date and time.
+- Whenever the external task provider sends the next task.
+
+Create a Next Task Delivery module.
+
+Settings:
+
+- Immediately.
+- 1 Day.
+- 2 Days.
+- 3 Days.
+- Custom Delay.
+- External Tool Controlled.
+- Pause New Tasks.
+- Resume New Tasks.
+
+The external tool may independently decide when to send the next task.
+
+Therefore:
+
+Do not assume that our system must generate the next task itself.
+
+Our system must accept and process the next task whenever the external tool delivers it.
+
+If delivery scheduling is controlled by the external tool, store and display the returned schedule information.
+
+If our system supports a delivery delay, implement it using persistent scheduled jobs.
+
+Do not rely on temporary browser timers.
+
+Use a reliable server-side scheduler or job queue.
+
+Each account must have independent task delivery settings.
+
+Example:
+
+Account 01: Immediately.
+
+Account 02: 1 Day.
+
+Account 03: 2 Days.
+
+Account 04: 3 Days.
+
+Account 05: External Tool Controlled.
+
+When a task is completed:
+
+1. Update its status.
+2. Save the completion timestamp.
+3. Update account statistics.
+4. Notify the external tool if the integration supports callbacks.
+5. Update the task history.
+6. Wait for the next external task according to the configured delivery policy.
+7. Display the next task when received.
+
+Never invent a task if the external tool has not supplied one.
+
+---
+
+# 10. TASK CENTER
+
+Create a professional task management interface.
+
+Task statuses:
+
+- New.
+- Pending Approval.
+- Approved.
+- Ready.
+- In Progress.
+- Completed.
+- Rejected.
+- Failed.
+- Cancelled.
+- Waiting for Next Task.
+
+Each task card must display:
+
+- Task ID.
+- Account Number.
+- Username.
+- Platform.
+- Task Title.
+- Task Description.
+- Target URL.
+- Received Date.
+- Scheduled Date.
+- Approval Status.
+- Execution Status.
+- Completion Date.
+- Failure Reason, if any.
+
+Task filters:
+
+- All Tasks.
+- Pending.
+- Approved.
+- In Progress.
+- Completed.
+- Rejected.
+- Failed.
+
+Add account-wise and date-wise filters.
+
+Task Details page must show all relevant information.
+
+Add an approval interface with:
+
+- Approve.
+- Reject.
+- Open in Account Workspace.
+- Mark as Completed.
+- Report Problem.
+
+Task completion must be auditable.
+
+Do not mark a task completed merely because a button was clicked. Require an explicit user confirmation or a valid configured verification event.
+
+---
+
+# 11. UNIVERSAL LIVE TRAINING ENGINE
+
+This is one of the platform's most important features.
+
+The AI assistant must not be restricted to one particular website or our future Private Social Playground.
+
+The owner must be able to train the assistant using different supported apps and websites.
+
+Examples:
+
+- A test website.
+- Instagram.
+- YouTube.
+- Chrome.
+- Other compatible Android applications.
+- Supported desktop browser applications in future versions.
+
+Build a Universal Training Engine.
+
+## 11.1 Live Training
+
+The owner can activate Live Training from the Android floating assistant.
+
+The assistant observes permitted information such as:
+
+- Current screen.
+- Screen changes.
+- Accessibility node information.
+- Touch and click events where available.
+- Scroll events.
+- Navigation events.
+- Voice instructions.
+- Action timestamps.
+
+The owner may speak instructions while manually demonstrating a workflow.
+
+Example:
+
+"Open YouTube, search for this channel, and navigate to its profile."
+
+The system should correlate:
+
+- Spoken instruction.
+- Screen state.
+- User action.
+- Resulting screen state.
+- Timestamp.
+
+Store a structured event timeline.
+
+Do not save only a screen recording.
+
+The system must attempt to create a structured workflow from the observed events.
+
+## 11.2 Universal Learning
+
+Create reusable universal action concepts:
+
+- Navigation.
+- Scroll.
+- Search.
+- Text Entry.
+- Page Recognition.
+- Element Recognition.
+- Screen State Detection.
+- Wait for Loading.
+- Error Detection.
+- Completion Verification.
+
+Create app-specific adapters for different interfaces.
+
+A workflow learned in one application must not automatically be assumed to work in every other application.
+
+If a different application has different UI structures, the system must learn or configure a compatible adapter.
+
+## 11.3 Training Approval
+
+Training must create a Draft Workflow.
+
+The owner must be able to:
+
+- Preview.
+- Review.
+- Edit.
+- Test.
+- Approve.
+- Activate.
+- Disable.
+- Archive.
+
+Never automatically activate an unreviewed training workflow.
+
+## 11.4 Android Technical Limitations
+
+Use native Android capabilities where required.
+
+Evaluate:
+
+- Android Accessibility Service.
+- MediaProjection screen capture.
+- Foreground service.
+- Microphone permission.
+- Speech recognition.
+- Overlay permission.
+- Secure WebSocket communication.
+
+The APK must explain why each permission is needed.
+
+Do not silently activate screen capture or microphone recording.
+
+Do not assume an ordinary Android application can control every other application.
+
+Follow Android security restrictions and the applicable platform rules.
+
+---
+
+# 12. TRAINING CENTER AND TRAINING LIBRARY
+
+Create a dedicated Training Center.
+
+Sections:
+
+1. Live Training.
+2. Saved Training.
+3. Training Library.
+4. Edit Training.
+5. Upload Training.
+6. Download Training.
+7. Version History.
+8. App Adapters.
+9. Training Test.
+10. Workflow Approval.
+
+Each saved training should contain:
+
+- Training ID.
+- Training Name.
+- Target App.
+- Target Platform.
+- Created Date.
+- Last Modified.
+- Version.
+- Action Count.
+- Required Permissions.
+- Adapter Information.
+- Workflow Status.
+
+## 12.1 Edit Training
+
+Allow the owner to manually edit:
+
+- Workflow name.
+- Action sequence.
+- Action parameters.
+- Wait conditions.
+- Element identifiers.
+- Error handling.
+- Validation rules.
+- Permission requirements.
+
+Use a visual workflow editor.
+
+Also provide an Advanced JSON Editor.
+
+Validate JSON and workflow structure before saving.
+
+Never execute arbitrary uploaded JavaScript or executable code as a workflow.
+
+## 12.2 Upload and Download
+
+Allow:
+
+- Exporting training.
+- Importing training.
+- Downloading workflow packages.
+- Uploading workflow packages.
+- Version comparison.
+- Restoring older versions.
+
+Use a documented, versioned workflow format.
+
+Validate imported files before activation.
+
+Provide clear error messages for incompatible adapters or workflow versions.
+
+---
+
+# 13. ANDROID FLOATING AI ASSISTANT
+
+Build a native Android companion application.
+
+The assistant must be compact and must not cover a large portion of the screen permanently.
+
+## 13.1 Minimized Floating Mode
+
+Display a small circular floating orb on the edge of the screen.
+
+Use a premium monochrome design.
+
+The floating orb must:
+
+- Be draggable.
+- Stay near the screen edge.
+- Avoid blocking important content.
+- Be collapsible.
+- Be accessible from supported screens.
+
+## 13.2 Expanded Mode
+
+When tapped, the floating orb expands into a compact assistant panel.
+
+Tabs:
+
+- Chat.
+- Voice.
+- Tasks.
+- Tools.
+- Permissions.
+
+Chat features:
+
+- Ask questions.
+- Receive explanations.
+- Send instructions.
+- Review pending approvals.
+- Inspect workflow status.
+- Request supported actions.
+
+Voice features:
+
+- Push-to-talk.
+- Voice recognition.
+- Spoken response where enabled.
+- Live training voice instructions.
+
+Quick actions:
+
+- Start Training.
+- Stop Training.
+- View Current Task.
+- Open Account Workspace.
+- View Task Status.
+- Emergency Stop.
+
+The assistant must not automatically execute every natural-language instruction without checking its permission policy.
+
+---
+
+# 14. PERMISSION CENTER — MANUALLY EDITABLE
+
+The Permission Center must be fully editable from the web dashboard.
+
+It is not a decorative settings page.
+
+Create three levels:
+
+A. Global Permissions.
+
+B. Account-specific Permissions.
+
+C. Workflow-specific Permissions.
+
+Each action must support:
+
+- Allow.
+- Confirm.
+- Block.
+
+Example permissions:
+
+- Screen Observation.
+- Voice Recognition.
+- Navigation.
+- Scrolling.
+- Search.
+- Text Entry.
+- Click.
+- Form Submission.
+- File Upload.
+- File Download.
+- Account Logout.
+- Delete Content.
+- Sensitive Account Changes.
+
+The system must also support additional platform-specific policies.
+
+The owner must be able to modify policies at any time.
+
+Provide:
+
+- Visual Permission Editor.
+- Advanced JSON Editor.
+- Save.
+- Validate.
+- Version History.
+- Restore Previous Policy.
+- Audit Log.
+- Emergency Stop.
+
+## 14.1 Permission Enforcement
+
+Permission rules must be enforced by the backend or trusted execution layer, not only by frontend controls.
+
+The system must verify permissions immediately before an action.
+
+A blocked action must never execute.
+
+A confirmation-required action must wait for explicit user approval.
+
+Changes to permissions must apply safely to future actions and stop or re-evaluate actions that are no longer permitted.
+
+Do not treat a user-editable policy as permission to bypass third-party platform security, access controls, or applicable platform rules.
+
+The platform's primary purpose is supervised personal productivity and manual task assistance.
+
+Do not implement engagement manipulation, fake activity, or autonomous interaction bots.
+
+---
+
+# 15. AI PROVIDER API — OPTIONAL
+
+The platform must support optional AI provider integration.
+
+The owner may configure an AI API key for:
+
+- Understanding complex instructions.
+- Training analysis.
+- Workflow draft generation.
+- Voice instruction interpretation.
+- Error explanation.
+- Training improvement.
+
+However, API usage must be optional.
+
+Create settings:
+
+- AI Provider Enabled / Disabled.
+- API Key.
+- Provider Selection.
+- Model Selection.
+- Usage Information.
+- Connection Test.
+
+When the AI provider is disabled:
+
+- Previously approved deterministic workflows may execute locally where supported.
+- Local screen observation must continue where permissions allow.
+- Local workflow storage must remain available.
+- Basic rule-based operations must work without external AI calls.
+
+When an unknown or ambiguous situation occurs, the system should stop and ask the owner for help rather than pretending to understand.
+
+API keys must be stored securely on the server or in an appropriate secure secret store.
+
+Never expose API keys in frontend JavaScript, browser storage, public configuration, or logs.
+
+IMPORTANT:
+
+The AI provider API and our own backend API are different things.
+
+The system will still communicate with its own backend even when an external AI provider is disabled.
+
+---
+
+# 16. ANALYTICS AND REPORTING
+
+Create detailed analytics.
+
+Global analytics:
+
+- Total tasks.
+- Completed tasks.
+- Rejected tasks.
+- Failed tasks.
+- Pending tasks.
+- Completion rate.
+- Rejection rate.
+- Account performance.
+- Task delivery frequency.
+
+Per-account analytics:
+
+- Total assigned.
+- Completed.
+- Rejected.
+- Failed.
+- Pending.
+- Average completion time.
+- Daily activity.
+- Weekly activity.
+- Monthly activity.
+
+Include date filters.
+
+Provide downloadable CSV reports.
+
+All numbers must be calculated from actual task records.
+
+---
+
+# 17. NOTIFICATIONS
+
+Create an in-app notification system.
+
+Notify the owner when:
+
+- A new task arrives.
+- A task requires approval.
+- A task is completed.
+- A task is rejected.
+- A task fails.
+- A new task arrives after a scheduled delay.
+- An account session expires.
+- A login needs attention.
+- A training workflow is ready for approval.
+- A workflow encounters an unexpected screen.
+- A permission is blocked.
+- The Android APK disconnects.
+
+Support notification history and read/unread states.
+
+---
+
+# 18. SECURITY
+
+Security is mandatory.
+
+Implement:
+
+- Secure authentication.
+- Strong password hashing.
+- Session management.
+- Role-based authorization where applicable.
+- Secure account session storage.
+- Encrypted sensitive data.
+- CSRF protection where applicable.
+- Rate limiting.
+- Input validation.
+- API authentication.
+- Webhook signature verification.
+- Audit logging.
+- Secure file uploads.
+- Secret management.
+- Database backups.
+
+Do not store plaintext passwords.
+
+Do not expose account session cookies to the frontend.
+
+Do not allow one account's browser session to be accessed by another account.
+
+Use strict account ownership checks on all relevant backend endpoints.
+
+---
+
+# 19. RECOMMENDED TECHNOLOGY STACK
+
+Choose stable, maintainable technologies.
+
+Preferred stack:
+
+FRONTEND:
+- Next.js.
+- TypeScript.
+- Tailwind CSS.
+- A high-quality component library.
+- Lucide Icons.
+- Responsive charting library.
+
+BACKEND:
+- Node.js.
+- TypeScript.
+- NestJS or a well-structured Node.js API.
+- REST API.
+- WebSocket where required.
+
+DATABASE:
+- PostgreSQL.
+- Prisma ORM or equivalent.
+
+BACKGROUND JOBS:
+- Redis-backed job queue or equivalent reliable scheduler.
+- Persistent scheduled tasks.
+- Retry and failure handling.
+
+BROWSER INFRASTRUCTURE:
+- Isolated browser contexts.
+- Suitable remote browser workers.
+- Secure browser streaming where required.
+
+ANDROID:
+- Kotlin.
+- Native Android application.
+- Accessibility Service.
+- Floating overlay.
+- MediaProjection where authorized.
+- Secure API communication.
+
+DEPLOYMENT:
+- Vercel for the web frontend.
+- Separate cloud backend or VPS/container hosting.
+- Managed PostgreSQL.
+- Redis or equivalent job infrastructure.
+- Secure object storage.
+
+Do not force every service onto Vercel if it requires persistent background execution.
+
+Keep infrastructure modular and scalable.
+
+---
+
+# 20. DATABASE ARCHITECTURE
+
+Create proper relational database schemas.
+
+At minimum include:
+
+- users
+- accounts
+- account_sessions
+- browser_contexts
+- external_integrations
+- external_webhooks
+- tasks
+- task_assignments
+- task_events
+- task_approvals
+- task_delivery_settings
+- notifications
+- training_sessions
+- training_events
+- training_workflows
+- workflow_versions
+- workflow_steps
+- universal_rules
+- app_adapters
+- permissions
+- permission_versions
+- execution_logs
+- ai_provider_settings
+- device_registrations
+- audit_logs
+
+Use foreign keys, indexes, unique constraints, timestamps, and appropriate relationships.
+
+Make the database scalable for many accounts and large task histories.
+
+---
+
+# 21. API DESIGN
+
+Create documented APIs for:
+
+Authentication.
+
+Account management.
+
+Browser session management.
+
+Task intake.
+
+Task assignment.
+
+Task approval.
+
+Task completion.
+
+Task rejection.
+
+Task history.
+
+External webhook integration.
+
+Task delivery scheduling.
+
+Training session creation.
+
+Training event recording.
+
+Workflow editing.
+
+Workflow import/export.
+
+Workflow approval.
+
+Permission management.
+
+Analytics.
+
+Notifications.
+
+Android device registration.
+
+Android assistant communication.
+
+Use proper validation and standardized error responses.
+
+Generate API documentation using OpenAPI/Swagger.
+
+---
+
+# 22. PROJECT STRUCTURE
+
+Create a clean, modular repository.
+
+Suggested structure:
+
+project-root/
+│
+├── apps/
+│   ├── web/
+│   ├── api/
+│   └── android/
+│
+├── packages/
+│   ├── shared-types/
+│   ├── validation/
+│   ├── ui/
+│   └── workflow-schema/
+│
+├── services/
+│   ├── browser-workers/
+│   ├── task-engine/
+│   ├── training-engine/
+│   └── notification-engine/
+│
+├── database/
+│   ├── schema/
+│   ├── migrations/
+│   └── seeds/
+│
+├── documentation/
+│   ├── architecture/
+│   ├── api/
+│   ├── deployment/
+│   └── android/
+│
+├── docker/
+│
+└── README.md
+
+You may improve the structure if there is a strong technical reason.
+
+---
+
+# 23. DEVELOPMENT REQUIREMENTS
+
+Do not generate a static mockup and claim the project is complete.
+
+Build real functionality.
+
+Follow this development order:
+
+PHASE 1:
+Project foundation, authentication, database, design system, responsive dashboard.
+
+PHASE 2:
+Account Center, isolated sessions, browser workspace prototype.
+
+PHASE 3:
+External Task Integration, task intake, multi-account task assignment.
+
+PHASE 4:
+Task Center, task history, task delivery scheduling, notifications.
+
+PHASE 5:
+Permission Center, policy validation, approval enforcement.
+
+PHASE 6:
+Training Center, training library, workflow editor, upload/download.
+
+PHASE 7:
+Universal Training Engine and app adapters.
+
+PHASE 8:
+Android APK, floating assistant, voice, screen observation, cloud sync.
+
+PHASE 9:
+Analytics, security hardening, testing, deployment.
+
+The separate Private Social Playground is explicitly OUT OF SCOPE.
+
+Do not begin building it.
+
+---
+
+# 24. TESTING REQUIREMENTS
+
+Create real automated tests.
+
+Test:
+
+- Authentication.
+- Account creation.
+- Account isolation.
+- Browser session isolation.
+- Login/logout states.
+- Task intake.
+- Duplicate webhook prevention.
+- Five simultaneous account task assignments.
+- Account-specific task routing.
+- Task completion.
+- Rejected task statistics.
+- Failed task statistics.
+- Immediate next-task delivery.
+- Delayed task delivery.
+- Custom schedules.
+- Permission enforcement.
+- Permission changes.
+- Workflow import/export.
+- Workflow version restoration.
+- Training approval.
+- Responsive UI.
+- Android connection.
+- Offline behavior where supported.
+
+Create integration tests for browser session isolation.
+
+Do not claim a platform integration works until it has been tested against the actual platform.
+
+---
+
+# 25. IMPORTANT PRODUCT BEHAVIOR
+
+The system must be designed around supervised assistance.
+
+The owner can:
+
+- Manually browse supported account workspaces.
+- Receive tasks.
+- Review task instructions.
+- Approve or reject tasks.
+- Navigate using voice instructions.
+- Train the assistant.
+- Review generated workflows.
+- Edit workflows.
+- Set permissions.
+- Start and stop supported workflows.
+
+The system must never silently perform an action that is blocked or requires confirmation.
+
+If an interface changes, a session expires, or an expected element is missing, stop and notify the owner.
+
+Do not pretend a task was completed when it was not verified.
+
+---
+
+# 26. UI QUALITY REQUIREMENTS
+
+The final application must be visually close to the two supplied reference images.
+
+Create these complete screens:
+
+1. Splash / Welcome.
+2. Login.
+3. Main Dashboard.
+4. Account Center.
+5. Individual Account Workspace.
+6. Embedded Browser View.
+7. Account Login / Logout.
+8. Task Center.
+9. Task Details.
+10. Task Approval.
+11. Task Delivery Settings.
+12. Training Center.
+13. Live Training.
+14. Training Library.
+15. Edit Training.
+16. Upload / Download Training.
+17. Workflow Editor.
+18. Permission Center.
+19. Advanced JSON Editor.
+20. Analytics.
+21. Notifications.
+22. AI Assistant.
+23. Settings.
+24. Security & Activity Logs.
+
+Use realistic loading states, empty states, error states, confirmation dialogs, and success feedback.
+
+No dead-end screens.
+
+No nonfunctional buttons.
+
+No emojis.
+
+---
+
+# 27. DELIVERY REQUIREMENTS
+
+When the project is complete, provide:
+
+1. Complete source code.
+2. Frontend.
+3. Backend.
+4. Database schema.
+5. Database migrations.
+6. API documentation.
+7. Android project source.
+8. Environment variable example.
+9. Docker configuration where needed.
+10. Deployment instructions.
+11. Testing instructions.
+12. Security notes.
+13. Integration status.
+14. Known limitations.
+15. A clear guide explaining how to run the project.
+
+Never place real API keys or passwords in the source code.
+
+Do not invent external integration credentials.
+
+If an external tool API specification is unavailable, build a configurable integration layer and clearly document the information needed to connect it.
+
+If a third-party platform blocks the intended embedded browser experience, report the exact limitation and provide an honest alternative.
+
+Do not use fake data to claim that a real integration works.
+
+---
+
+# 28. FINAL INSTRUCTION
+
+First inspect both uploaded reference images carefully.
+
+Then inspect the development environment and existing repository.
+
+If an existing project is present, preserve useful code and avoid unnecessary destructive changes.
+
+Create the architecture and begin implementation.
+
+Do not stop after generating a plan or a dashboard mockup.
+
+Build the actual application in small, testable stages.
+
+After each major phase:
+
+- Run the application.
+- Run relevant tests.
+- Fix errors.
+- Verify the UI.
+- Verify backend behavior.
+- Update documentation.
+
+Do not skip unresolved requirements.
+
+If a critical external dependency or missing credential prevents a real integration, implement the working parts, identify the exact blocker, and request only the information genuinely needed.
+
+Your goal is to deliver a premium, reliable, secure, responsive, fully functional AI Automation Platform that follows the supplied design references and all requirements in this specification.
+
+The final result should feel like a professionally engineered SaaS product, not a generic AI-generated dashboard.

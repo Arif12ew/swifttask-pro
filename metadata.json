@@ -1,0 +1,6 @@
+{
+  "name": "AI Automation Platform",
+  "description": "Cloud-based multi-account management, universal live training engine, permission center, and Android AI assistant workspace.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
