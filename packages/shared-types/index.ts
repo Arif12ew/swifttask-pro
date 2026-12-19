@@ -235,3 +235,120 @@ export interface DashboardSummary {
   accounts: AccountRecord[];
   androidConnected: boolean;
 }
+
+export type AiKeyProvider =
+  | 'gemini'
+  | 'groq'
+  | 'openrouter'
+  | 'openai'
+  | 'deepseek'
+  | 'mistral'
+  | 'anthropic'
+  | 'custom';
+
+export type AiKeyStatus = 'active' | 'cooldown' | 'exhausted' | 'error' | 'disabled';
+
+export interface AiKeyRecord {
+  id: string;
+  label: string;
+  provider: AiKeyProvider;
+  model: string;
+  base_url: string | null;
+  api_key_masked: string;
+  is_free_tier: boolean;
+  credit_limit_usd: number;
+  credit_used_usd: number;
+  credit_remaining_usd: number | null;
+  credit_limit_tokens: number;
+  tokens_input_used: number;
+  tokens_output_used: number;
+  tokens_total_used: number;
+  tokens_remaining: number | null;
+  requests_total: number;
+  requests_failed: number;
+  input_price_per_1m: number;
+  output_price_per_1m: number;
+  priority: number;
+  enabled: boolean;
+  status: AiKeyStatus;
+  cooldown_until: string | null;
+  last_error: string | null;
+  last_latency_ms: number | null;
+  last_used_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AiKeyUsageLog {
+  id: string;
+  key_id: string | null;
+  key_label: string;
+  provider: string;
+  model: string;
+  purpose: string;
+  status: 'success' | 'failover' | 'error';
+  tokens_input: number;
+  tokens_output: number;
+  tokens_total: number;
+  cost_usd: number;
+  is_free_tier: boolean;
+  latency_ms: number;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface AiKeyProviderBreakdown {
+  provider: string;
+  total_keys: number;
+  active_keys: number;
+  exhausted_keys: number;
+  cooldown_keys: number;
+  error_keys: number;
+  disabled_keys: number;
+  free_keys: number;
+  paid_keys: number;
+  tokens_total_used: number;
+  requests_total: number;
+  credit_limit_usd: number;
+  credit_used_usd: number;
+  credit_remaining_usd: number;
+  has_unlimited_free: boolean;
+}
+
+export interface AiKeyPoolResponse {
+  keys: AiKeyRecord[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    total: number;
+    totalPages: number;
+  };
+  summary: {
+    total_keys: number;
+    active_keys: number;
+    cooldown_keys: number;
+    exhausted_keys: number;
+    error_keys: number;
+    disabled_keys: number;
+    free_keys: number;
+    paid_keys: number;
+    total_tokens_input: number;
+    total_tokens_output: number;
+    total_tokens_used: number;
+    total_requests: number;
+    total_failed_requests: number;
+    total_credit_limit_usd: number;
+    total_credit_used_usd: number;
+    total_credit_remaining_usd: number;
+    avg_latency_ms: number;
+    server_env_key_configured: boolean;
+    server_env_key_enabled: boolean;
+    fast_mode: boolean;
+    auto_failover: boolean;
+    usd_to_bdt_rate: number;
+    default_model: string;
+  };
+  providerBreakdown: AiKeyProviderBreakdown[];
+  recentLogs: AiKeyUsageLog[];
+}
+

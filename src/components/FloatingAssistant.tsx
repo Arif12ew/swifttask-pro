@@ -31,6 +31,13 @@ interface ChatMessage {
   usedExternalAi?: boolean;
   savedMemory?: { id: string; trigger_phrase: string };
   suggestedAction?: string;
+  latencyMs?: number;
+  usedKeyLabel?: string;
+  usedProvider?: string;
+  tokensUsed?: number;
+  costUsd?: number;
+  isFreeTier?: boolean;
+  failoverCount?: number;
 }
 
 interface FloatingAssistantProps {
@@ -98,6 +105,13 @@ export const FloatingAssistant: React.FC<FloatingAssistantProps> = ({
         usedExternalAi?: boolean;
         suggestedAction?: string;
         savedMemory?: { id: string; trigger_phrase: string };
+        latencyMs?: number;
+        usedKeyLabel?: string;
+        usedProvider?: string;
+        tokensUsed?: number;
+        costUsd?: number;
+        isFreeTier?: boolean;
+        failoverCount?: number;
       }>('/api/assistant/chat', {
         method: 'POST',
         body: JSON.stringify({ message: content }),
@@ -113,6 +127,13 @@ export const FloatingAssistant: React.FC<FloatingAssistantProps> = ({
           usedExternalAi: res.usedExternalAi,
           savedMemory: res.savedMemory,
           suggestedAction: res.suggestedAction,
+          latencyMs: res.latencyMs,
+          usedKeyLabel: res.usedKeyLabel,
+          usedProvider: res.usedProvider,
+          tokensUsed: res.tokensUsed,
+          costUsd: res.costUsd,
+          isFreeTier: res.isFreeTier,
+          failoverCount: res.failoverCount,
         },
       ]);
       if (autoSpeak) {
@@ -347,12 +368,14 @@ export const FloatingAssistant: React.FC<FloatingAssistantProps> = ({
                   {m.role === 'assistant' && (
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px] text-zinc-500">
                       <div className="flex items-center gap-2">
-                        <span>
+                        <span className="font-mono">
                           {m.usedExternalAi
-                            ? 'Gemini AI (Training-Only)'
+                            ? `${m.usedProvider ? m.usedProvider.toUpperCase() : 'AI'}${m.latencyMs ? ` · ${m.latencyMs}ms` : ''}${
+                                m.isFreeTier ? ' · FREE' : m.costUsd ? ` · $${m.costUsd.toFixed(5)}` : ''
+                              }${m.failoverCount ? ` · ↻${m.failoverCount}` : ''}`
                             : m.savedMemory
-                            ? 'Saved to Mind'
-                            : 'Local Mind'}
+                              ? 'Saved to Mind'
+                              : 'Local Mind'}
                         </span>
                         <button
                           type="button"

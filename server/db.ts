@@ -381,14 +381,71 @@ function initSchema(db: DatabaseSync) {
       owner_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
       enabled INTEGER NOT NULL DEFAULT 0,
       provider TEXT NOT NULL DEFAULT 'gemini',
-      model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+      model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite',
       training_only_isolation INTEGER NOT NULL DEFAULT 1,
+      fast_mode INTEGER NOT NULL DEFAULT 1,
+      auto_failover INTEGER NOT NULL DEFAULT 1,
+      server_env_key_enabled INTEGER NOT NULL DEFAULT 1,
+      usd_to_bdt_rate REAL NOT NULL DEFAULT 120,
       usage_requests INTEGER NOT NULL DEFAULT 0,
       usage_tokens INTEGER NOT NULL DEFAULT 0,
       last_test_status TEXT,
       last_test_at TEXT,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS ai_api_keys (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      label TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT 'gemini',
+      model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite',
+      base_url TEXT,
+      api_key_encrypted TEXT NOT NULL,
+      api_key_masked TEXT NOT NULL,
+      is_free_tier INTEGER NOT NULL DEFAULT 1,
+      credit_limit_usd REAL NOT NULL DEFAULT 0,
+      credit_used_usd REAL NOT NULL DEFAULT 0,
+      credit_limit_tokens INTEGER NOT NULL DEFAULT 0,
+      tokens_input_used INTEGER NOT NULL DEFAULT 0,
+      tokens_output_used INTEGER NOT NULL DEFAULT 0,
+      tokens_total_used INTEGER NOT NULL DEFAULT 0,
+      requests_total INTEGER NOT NULL DEFAULT 0,
+      requests_failed INTEGER NOT NULL DEFAULT 0,
+      input_price_per_1m REAL NOT NULL DEFAULT 0,
+      output_price_per_1m REAL NOT NULL DEFAULT 0,
+      priority INTEGER NOT NULL DEFAULT 100,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'active',
+      cooldown_until TEXT,
+      last_error TEXT,
+      last_latency_ms INTEGER,
+      last_used_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_ai_api_keys_owner_prio ON ai_api_keys(owner_id, enabled, status, priority);
+    CREATE INDEX IF NOT EXISTS idx_ai_api_keys_owner_provider ON ai_api_keys(owner_id, provider);
+
+    CREATE TABLE IF NOT EXISTS ai_key_usage_logs (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      key_id TEXT REFERENCES ai_api_keys(id) ON DELETE SET NULL,
+      key_label TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      status TEXT NOT NULL,
+      tokens_input INTEGER NOT NULL DEFAULT 0,
+      tokens_output INTEGER NOT NULL DEFAULT 0,
+      tokens_total INTEGER NOT NULL DEFAULT 0,
+      cost_usd REAL NOT NULL DEFAULT 0,
+      is_free_tier INTEGER NOT NULL DEFAULT 1,
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_ai_key_usage_owner ON ai_key_usage_logs(owner_id, created_at DESC);
 
     CREATE TABLE IF NOT EXISTS device_registrations (
       id TEXT PRIMARY KEY,
@@ -481,6 +538,18 @@ function initSchema(db: DatabaseSync) {
   const aiCols = (db.prepare(`PRAGMA table_info(ai_provider_settings)`).all() as Array<{ name: string }>).map((c) => c.name);
   if (!aiCols.includes('training_only_isolation')) {
     db.exec(`ALTER TABLE ai_provider_settings ADD COLUMN training_only_isolation INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!aiCols.includes('fast_mode')) {
+    db.exec(`ALTER TABLE ai_provider_settings ADD COLUMN fast_mode INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!aiCols.includes('auto_failover')) {
+    db.exec(`ALTER TABLE ai_provider_settings ADD COLUMN auto_failover INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!aiCols.includes('usd_to_bdt_rate')) {
+    db.exec(`ALTER TABLE ai_provider_settings ADD COLUMN usd_to_bdt_rate REAL NOT NULL DEFAULT 120`);
+  }
+  if (!aiCols.includes('server_env_key_enabled')) {
+    db.exec(`ALTER TABLE ai_provider_settings ADD COLUMN server_env_key_enabled INTEGER NOT NULL DEFAULT 1`);
   }
 
   seedPlatformDefaults(db);
@@ -645,8 +714,8 @@ export function seedOwnerWorkspace(db: DatabaseSync, ownerId: string) {
   `).run(`pv_${generateToken(8)}`, `perm_global_${ownerId}`, JSON.stringify(defaultGlobalPolicy), ownerId);
 
   db.prepare(`
-    INSERT INTO ai_provider_settings (id, owner_id, enabled, provider, model, usage_requests, usage_tokens)
-    VALUES (?, ?, ?, 'gemini', 'gemini-4-hydrogen', 0, 0)
+    INSERT INTO ai_provider_settings (id, owner_id, enabled, provider, model, fast_mode, auto_failover, usd_to_bdt_rate, usage_requests, usage_tokens)
+    VALUES (?, ?, ?, 'gemini', 'gemini-3.5-flash-lite', 1, 1, 120, 0, 0)
   `).run(`ai_${ownerId}`, ownerId, process.env.GEMINI_API_KEY ? 1 : 0);
 
   const defaultSecret = process.env.EXTERNAL_WEBHOOK_SECRET || generateToken(24);

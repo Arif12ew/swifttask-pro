@@ -6,6 +6,7 @@ import {
   BookOpen,
   Bot,
   Cable,
+  Cpu,
   Home,
   KeyRound,
   LayoutDashboard,
@@ -46,6 +47,9 @@ const ConnectorView = lazy(() =>
 const TaskProvidersView = lazy(() =>
   import('./views/TaskProvidersView').then((m) => ({ default: m.TaskProvidersView }))
 );
+const AiKeysPoolView = lazy(() =>
+  import('./views/AiKeysPoolView').then((m) => ({ default: m.AiKeysPoolView }))
+);
 const AnalyticsView = lazy(() => import('./views/AnalyticsView').then((m) => ({ default: m.AnalyticsView })));
 const NotificationsView = lazy(() =>
   import('./views/NotificationsAndLogsView').then((m) => ({ default: m.NotificationsView }))
@@ -63,6 +67,7 @@ type NavSection =
   | 'accounts'
   | 'tasks'
   | 'providers'
+  | 'ai-keys'
   | 'training'
   | 'permissions'
   | 'connector'
@@ -78,6 +83,7 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.ComponentTyp
   { id: 'accounts', label: 'Account Center', icon: Users },
   { id: 'tasks', label: 'Task Center', icon: ListTodo },
   { id: 'providers', label: 'Task Providers', icon: KeyRound },
+  { id: 'ai-keys', label: 'AI Keys & Credits', icon: Cpu },
   { id: 'training', label: 'Training Center', icon: Sliders },
   { id: 'permissions', label: 'Permission Center', icon: Shield },
   { id: 'connector', label: 'Connector Hub', icon: Cable },
@@ -450,6 +456,8 @@ export default function App() {
                     onRefreshDashboard={loadDashboard}
                   />
                 )}
+
+                {section === 'ai-keys' && <AiKeysPoolView />}
 
                 {section === 'training' && (
                   <TrainingCenterView key="live" initialTab="live" accounts={dashboard?.accounts || []} />

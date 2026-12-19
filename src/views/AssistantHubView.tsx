@@ -34,6 +34,10 @@ interface AiSettings {
   usage_tokens: number;
   last_test_status: string | null;
   last_test_at: string | null;
+  server_env_key_enabled?: boolean;
+  rawEnvKeyPresent?: boolean;
+  poolKeysTotal?: number;
+  poolKeysActive?: number;
   serverKeyConfigured: boolean;
 }
 
@@ -120,15 +124,27 @@ export const AssistantHubView: React.FC<{ onNavigate: (section: string) => void 
     if (!stopFn) setListening(false);
   };
 
-  const handleSaveAi = async (enabled: boolean, model: string) => {
+  const handleSaveAi = async (enabled: boolean, model: string, serverEnvKeyEnabled?: boolean) => {
     setNotice(null);
     try {
+      const body: Record<string, unknown> = { enabled, model };
+      if (serverEnvKeyEnabled !== undefined) {
+        body.server_env_key_enabled = serverEnvKeyEnabled;
+      }
       await apiRequest('/api/settings/ai', {
         method: 'PUT',
-        body: JSON.stringify({ enabled, model }),
+        body: JSON.stringify(body),
       });
       await loadAll();
-      setNotice(enabled ? 'Server Gemini AI mode enabled.' : 'Switched to Zero-Key Local Assistant Mind mode.');
+      if (serverEnvKeyEnabled !== undefined) {
+        setNotice(
+          serverEnvKeyEnabled
+            ? 'Built-in Server GEMINI_API_KEY turned ON.'
+            : 'Built-in Server GEMINI_API_KEY turned OFF — it will not be called.'
+        );
+      } else {
+        setNotice(enabled ? 'Server Gemini AI mode enabled.' : 'Switched to Zero-Key Local Assistant Mind mode.');
+      }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Failed to update AI settings');
     }
@@ -328,21 +344,59 @@ export const AssistantHubView: React.FC<{ onNavigate: (section: string) => void 
                     onChange={(e) => handleSaveAi(ai.enabled, e.target.value)}
                     className="w-full h-9 px-2.5 rounded-lg bg-white border border-zinc-200 font-semibold"
                   >
-                    <option value="gemini-4-hydrogen">Gemini Flash (Standard)</option>
-                    <option value="gemini-3.5-flash-lite">Gemini Flash Lite (Fast)</option>
+                    <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Fastest)</option>
+                    <option value="gemini-helium">Gemini Helium (Fast Flash)</option>
+                    <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Deeper)</option>
                   </select>
                 </div>
 
-                <div className="p-3 rounded-xl bg-zinc-50 border border-zinc-200">
-                  <p className="text-zinc-500">Server Secret (GEMINI_API_KEY)</p>
-                  <p
-                    className={`font-semibold mt-1.5 inline-flex items-center gap-1 ${
-                      ai.serverKeyConfigured ? 'text-emerald-700' : 'text-amber-700'
-                    }`}
+                <div className="p-3 rounded-xl bg-zinc-50 border border-zinc-200 flex flex-col justify-between gap-2">
+                  <div>
+                    <p className="text-zinc-500">Built-in Gemini Key</p>
+                    <p
+                      className={`font-semibold mt-1 inline-flex items-center gap-1 ${
+                        ai.rawEnvKeyPresent && ai.server_env_key_enabled !== false
+                          ? 'text-emerald-700'
+                          : ai.server_env_key_enabled === false
+                            ? 'text-zinc-500'
+                            : 'text-amber-700'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {ai.server_env_key_enabled === false
+                          ? 'Turned OFF'
+                          : ai.rawEnvKeyPresent
+                            ? 'ON (Active)'
+                            : (ai.poolKeysActive || 0) > 0
+                              ? `${ai.poolKeysActive} Pool Active`
+                              : 'Not Set'}
+                      </span>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={ai.server_env_key_enabled !== false}
+                    aria-label="Toggle built-in server Gemini API key"
+                    onClick={() => handleSaveAi(ai.enabled, ai.model, ai.server_env_key_enabled === false)}
+                    className="inline-flex items-center gap-1.5 w-fit"
                   >
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>{ai.serverKeyConfigured ? 'Configured in Server Secrets' : 'Not Set (Local Mode Active)'}</span>
-                  </p>
+                    <span
+                      className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                        ai.server_env_key_enabled !== false ? 'bg-emerald-600' : 'bg-zinc-300'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                          ai.server_env_key_enabled !== false ? 'translate-x-[18px]' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </span>
+                    <span className="text-[10px] font-bold uppercase text-zinc-600">
+                      {ai.server_env_key_enabled !== false ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
                 </div>
 
                 <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
@@ -382,6 +436,13 @@ export const AssistantHubView: React.FC<{ onNavigate: (section: string) => void 
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${testingAi ? 'animate-spin' : ''}`} />
                 <span>{testingAi ? 'Testing...' : 'Test Server AI Connection'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('ai-keys')}
+                className="h-9 px-4 rounded-xl border border-zinc-200 text-[#111215] text-xs font-semibold hover:bg-zinc-50"
+              >
+                Manage AI Keys &amp; Credits (500+)
               </button>
               <button
                 type="button"

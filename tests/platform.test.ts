@@ -804,6 +804,153 @@ test('10. Android Companion two-way WebSocket background training & voice Q&A re
   assert.ok(buf.includes(Buffer.from('.github/workflows/build-android-apk.yml', 'utf8')));
 });
 
+test('Test 11: Multi-Key AI Pool supports 450+ keys bulk import, masked secrets, credits & fast mode', async () => {
+  // 1. Add a paid OpenAI key with $10 budget
+  const addPaid = await api('/api/ai-keys', {
+    method: 'POST',
+    body: JSON.stringify({
+      label: 'OpenAI Primary',
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      api_key: 'sk-test-secret-value-1234567890',
+      is_free_tier: false,
+      credit_limit_usd: 10,
+      priority: 1,
+    }),
+  });
+  assert.equal(addPaid.status, 201);
+  const rawBodyStr = JSON.stringify(addPaid.data);
+  assert.ok(!rawBodyStr.includes('sk-test-secret-value-1234567890'), 'Raw API key must never be returned');
+  assert.ok(!rawBodyStr.includes('api_key_encrypted'), 'Encrypted blob must never be exposed to client');
+  assert.equal(addPaid.data.key.api_key_masked, 'sk-t••••7890');
+  assert.equal(addPaid.data.key.credit_remaining_usd, 10);
+
+  // 2. Bulk import 450 Gemini free keys in one batch
+  const bulkLines = Array.from({ length: 450 }, (_, i) => `Gemini Free #${i + 1},AIzaFakeTestKey_${String(i).padStart(4, '0')}_XYZ`).join('\n');
+  const bulkRes = await api('/api/ai-keys/bulk', {
+    method: 'POST',
+    body: JSON.stringify({
+      raw_text: bulkLines,
+      default_provider: 'gemini',
+      default_model: 'gemini-3.5-flash-lite',
+      default_is_free_tier: true,
+      start_priority: 2,
+      label_prefix: 'Gemini',
+    }),
+  });
+  assert.equal(bulkRes.status, 201);
+  assert.equal(bulkRes.data.imported, 450);
+  assert.equal(bulkRes.data.skipped, 0);
+
+  // 3. Query paginated snapshot & verify provider breakdown + summary
+  const listRes = await api('/api/ai-keys?page=1&pageSize=25');
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.data.summary.total_keys, 451);
+  assert.equal(listRes.data.summary.active_keys, 451);
+  assert.equal(listRes.data.summary.free_keys, 450);
+  assert.equal(listRes.data.summary.paid_keys, 1);
+  assert.equal(listRes.data.summary.total_credit_limit_usd, 10);
+  assert.equal(listRes.data.summary.total_credit_remaining_usd, 10);
+  assert.equal(listRes.data.keys.length, 25);
+  assert.equal(listRes.data.pagination.totalPages, 19);
+  assert.ok(!JSON.stringify(listRes.data).includes('AIzaFakeTestKey_0001_XYZ'), 'Bulk keys must stay masked');
+
+  const geminiBreakdown = listRes.data.providerBreakdown.find((p: { provider: string }) => p.provider === 'gemini');
+  const openaiBreakdown = listRes.data.providerBreakdown.find((p: { provider: string }) => p.provider === 'openai');
+  assert.equal(geminiBreakdown.total_keys, 450);
+  assert.equal(geminiBreakdown.has_unlimited_free, true);
+  assert.equal(openaiBreakdown.total_keys, 1);
+  assert.equal(openaiBreakdown.credit_remaining_usd, 10);
+
+  // 4. Update Fast Mode, Auto-Failover, default fast model, and BDT exchange rate
+  const settingsRes = await api('/api/ai-keys/pool-settings', {
+    method: 'PUT',
+    body: JSON.stringify({
+      fast_mode: true,
+      auto_failover: true,
+      usd_to_bdt_rate: 122,
+      model: 'gemini-3.5-flash-lite',
+    }),
+  });
+  assert.equal(settingsRes.status, 200);
+
+  const afterSettings = await api('/api/ai-keys?page=1&pageSize=10');
+  assert.equal(afterSettings.data.summary.fast_mode, true);
+  assert.equal(afterSettings.data.summary.auto_failover, true);
+  assert.equal(afterSettings.data.summary.usd_to_bdt_rate, 122);
+  assert.equal(afterSettings.data.summary.default_model, 'gemini-3.5-flash-lite');
+
+  // 5. Reject unsafe SSRF custom endpoint URL
+  const badUrl = await api('/api/ai-keys', {
+    method: 'POST',
+    body: JSON.stringify({
+      label: 'Unsafe Local',
+      provider: 'custom',
+      base_url: 'http://127.0.0.1:8080/v1/chat/completions',
+      api_key: 'sk-local-test-123456',
+    }),
+  });
+  assert.equal(badUrl.status, 400);
+
+  // 6. Test single key deletion and bulk disable/enable
+  const delOne = await api(`/api/ai-keys/${addPaid.data.key.id}`, { method: 'DELETE' });
+  assert.equal(delOne.status, 200);
+  const afterDel = await api('/api/ai-keys?page=1&pageSize=10');
+  assert.equal(afterDel.data.summary.total_keys, 450);
+
+  const disableAll = await api('/api/ai-keys/bulk-action', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'disable_all' }),
+  });
+  assert.equal(disableAll.status, 200);
+  assert.equal(disableAll.data.affected, 450);
+
+  const enableAll = await api('/api/ai-keys/bulk-action', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'enable_all' }),
+  });
+  assert.equal(enableAll.status, 200);
+  assert.equal(enableAll.data.affected, 450);
+
+  // 7. Test per-provider group ON/OFF switches
+  const disableGemini = await api('/api/ai-keys/bulk-action', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'disable_provider', provider: 'gemini' }),
+  });
+  assert.equal(disableGemini.status, 200);
+  assert.equal(disableGemini.data.affected, 450);
+  const afterDisGem = await api('/api/ai-keys?page=1&pageSize=10');
+  const gemAfterOff = afterDisGem.data.providerBreakdown.find((p: { provider: string }) => p.provider === 'gemini');
+  assert.equal(gemAfterOff.disabled_keys, 450);
+  assert.equal(gemAfterOff.active_keys, 0);
+
+  const enableGemini = await api('/api/ai-keys/bulk-action', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'enable_provider', provider: 'gemini' }),
+  });
+  assert.equal(enableGemini.status, 200);
+  assert.equal(enableGemini.data.affected, 450);
+
+  // 8. Test built-in server GEMINI_API_KEY ON/OFF switch persistence
+  const envOff = await api('/api/ai-keys/pool-settings', {
+    method: 'PUT',
+    body: JSON.stringify({ server_env_key_enabled: false }),
+  });
+  assert.equal(envOff.status, 200);
+  const poolAfterEnvOff = await api('/api/ai-keys?page=1&pageSize=10');
+  assert.equal(poolAfterEnvOff.data.summary.server_env_key_enabled, false);
+  const settingsAfterEnvOff = await api('/api/settings/ai');
+  assert.equal(settingsAfterEnvOff.data.settings.server_env_key_enabled, false);
+
+  const envOn = await api('/api/settings/ai', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled: true, model: 'gemini-3.5-flash-lite', server_env_key_enabled: true }),
+  });
+  assert.equal(envOn.status, 200);
+  const poolAfterEnvOn = await api('/api/ai-keys?page=1&pageSize=10');
+  assert.equal(poolAfterEnvOn.data.summary.server_env_key_enabled, true);
+});
+
 
 
 

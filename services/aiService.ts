@@ -1,8 +1,6 @@
-import { GoogleGenAI } from '@google/genai';
 import type { DatabaseSync } from 'node:sqlite';
 import { generateToken } from '../server/crypto.ts';
-
-let sharedClient: GoogleGenAI | null = null;
+import { executeWithKeyPool, isServerEnvKeyActive } from './aiKeyPool.ts';
 
 export interface AssistantMemoryRecord {
   id: string;
@@ -15,23 +13,18 @@ export interface AssistantMemoryRecord {
   updated_at: string;
 }
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
-  if (!sharedClient) {
-    sharedClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-  }
-  return sharedClient;
+function normalizeModel(model?: string | null): string {
+  if (model === 'gemini-helium') return 'gemini-helium';
+  if (model === 'gemini-4-hydrogen') return 'gemini-4-hydrogen';
+  return 'gemini-3.5-flash-lite';
 }
 
-function normalizeModel(model?: string | null): string {
-  if (model === 'gemini-3.5-flash-lite') return 'gemini-3.5-flash-lite';
-  return 'gemini-4-hydrogen';
+function hasAnyAiKey(db: DatabaseSync, ownerId: string): boolean {
+  if (isServerEnvKeyActive(db, ownerId)) return true;
+  const row = db
+    .prepare(`SELECT COUNT(*) as cnt FROM ai_api_keys WHERE owner_id = ? AND enabled = 1 AND status = 'active'`)
+    .get(ownerId) as { cnt: number } | undefined;
+  return Number(row?.cnt || 0) > 0;
 }
 
 export function listAssistantMemories(db: DatabaseSync, ownerId: string): AssistantMemoryRecord[] {
@@ -210,14 +203,24 @@ function findBestMemoryAndWorkflow(
   return { matchedMemory: bestMem, matchedWorkflow: bestWf };
 }
 
-export async function testAiProviderConnection(db: DatabaseSync, ownerId: string): Promise<{ ok: boolean; message: string; model: string }> {
+export async function testAiProviderConnection(
+  db: DatabaseSync,
+  ownerId: string
+): Promise<{
+  ok: boolean;
+  message: string;
+  model: string;
+  latencyMs?: number;
+  keyLabel?: string;
+  provider?: string;
+  failoverCount?: number;
+}> {
   const settings = db
     .prepare(`SELECT model FROM ai_provider_settings WHERE owner_id = ?`)
     .get(ownerId) as { model: string } | undefined;
   const model = normalizeModel(settings?.model);
 
-  const client = getGeminiClient();
-  if (!client) {
+  if (!hasAnyAiKey(db, ownerId)) {
     db.prepare(`
       UPDATE ai_provider_settings
       SET last_test_status = 'missing_key', last_test_at = datetime('now'), updated_at = datetime('now')
@@ -226,24 +229,45 @@ export async function testAiProviderConnection(db: DatabaseSync, ownerId: string
     return {
       ok: false,
       model,
-      message: 'GEMINI_API_KEY is not set in Server Secrets. Local Assistant Mind, Voice Training, and Phone Screen Observer remain 100% active without an API key.',
+      message: 'No active AI API keys configured yet. Add keys in AI Keys & Credits or set GEMINI_API_KEY in Server Secrets.',
     };
   }
 
   try {
-    const interaction = await client.interactions.create({
-      model,
-      input: 'Reply with OK to verify training-only tutor connectivity.',
-      generation_config: { thinking_level: 'low' },
-      store: false,
+    const res = await executeWithKeyPool(db, ownerId, {
+      systemInstruction: 'Reply strictly with OK.',
+      prompt: 'Ping',
+      purpose: 'connection_test',
+      preferredModel: model,
     });
-    const text = interaction.output_text?.trim() || 'OK';
+    if (!res) {
+      db.prepare(`
+        UPDATE ai_provider_settings
+        SET last_test_status = 'missing_key', last_test_at = datetime('now'), updated_at = datetime('now')
+        WHERE owner_id = ?
+      `).run(ownerId);
+      return {
+        ok: false,
+        model,
+        message: 'No eligible active key available (all exhausted or disabled). Check AI Keys & Credits.',
+      };
+    }
     db.prepare(`
       UPDATE ai_provider_settings
-      SET usage_requests = usage_requests + 1, last_test_status = 'connected', last_test_at = datetime('now'), updated_at = datetime('now')
+      SET last_test_status = 'connected', last_test_at = datetime('now'), updated_at = datetime('now')
       WHERE owner_id = ?
     `).run(ownerId);
-    return { ok: true, model, message: `Connected (Training-Only Tutor Verified: ${text.slice(0, 40)})` };
+    return {
+      ok: true,
+      model: res.model,
+      latencyMs: res.latencyMs,
+      keyLabel: res.keyLabel,
+      provider: res.provider,
+      failoverCount: res.failoverCount,
+      message: `Connected via ${res.keyLabel} (${res.provider} · ${res.model}) in ${res.latencyMs}ms · ${
+        res.isFreeTier ? 'FREE' : `$${res.costUsd.toFixed(6)}`
+      }${res.failoverCount > 0 ? ` · ${res.failoverCount} auto-failover` : ''}`,
+    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Connection failed';
     db.prepare(`
@@ -283,6 +307,14 @@ export async function runTrainingTutorComprehension(
   followUpQuestions: string[];
   usedExternalAi: boolean;
   scope: 'training_only';
+  latencyMs?: number;
+  usedKeyLabel?: string;
+  usedProvider?: string;
+  usedModel?: string;
+  tokensUsed?: number;
+  costUsd?: number;
+  isFreeTier?: boolean;
+  failoverCount?: number;
 }> {
   const isBengali =
     input.preferredLang === 'bn-BD' ||
@@ -360,56 +392,52 @@ export async function runTrainingTutorComprehension(
     );
   }
 
-  // Optional Training-Only Gemini AI comprehension (strictly sandboxed to training evaluation only)
+  // Optional Training-Only AI comprehension via fast Key Pool with instant auto-failover
   const settings = db
     .prepare(`SELECT enabled, model FROM ai_provider_settings WHERE owner_id = ?`)
     .get(ownerId) as { enabled: number; model: string } | undefined;
-  const client = getGeminiClient();
 
-  if (settings?.enabled === 1 && client) {
+  if (settings?.enabled === 1 && hasAnyAiKey(db, ownerId)) {
     try {
       const stepsSummary = events
-        .map(
-          (e) =>
-            `#${e.seq} [${e.action_type}] screen="${e.screen_state}" selector="${e.element_selector || ''}" spoken="${
-              e.spoken_instruction || ''
-            }"`
-        )
+        .slice(-10)
+        .map((e) => `#${e.seq}[${e.action_type}] ${e.screen_state}: ${e.spoken_instruction || e.element_selector || ''}`)
         .join('\n');
 
-      const interaction = await client.interactions.create({
-        model: normalizeModel(settings.model),
-        system_instruction:
-          'You are a Training-Only AI Tutor. You ONLY help verify whether a human-taught phone or browser workflow is clear. You have ZERO access to automated task execution, providers, or accounts outside this training chat. If the user asks "তুমি কি বুঝতে পেরেছ?" / "Did you understand?" and steps are clear, start with "হ্যাঁ, আমি বুঝতে পেরেছি..." (or "Yes, I understood...") and briefly summarize what you learned. If anything critical is ambiguous or missing, honestly say what is unclear and ask 1-2 short clarifying questions in the owner language (Bengali or English). Keep replies concise (2-4 sentences) suitable for voice readout.',
-        input: `Target App/Scope: ${input.targetApp} (${input.targetPlatform})\nWorkflow: ${input.sessionName}\nLive Screen Context: ${
-          input.screenContext || 'Not provided'
-        }\nObserved Steps:\n${stepsSummary}\n\nUser Question/Note: ${
-          input.question || (isBengali ? 'তুমি কি কাজটি বুঝতে পেরেছ?' : 'Did you understand the workflow?')
+      const res = await executeWithKeyPool(db, ownerId, {
+        purpose: 'training_tutor',
+        preferredModel: normalizeModel(settings.model),
+        systemInstruction:
+          'Fast Training-Only AI Tutor. Reply briefly (1-3 spoken sentences) in Bengali or English matching the user. If clear, start with "হ্যাঁ, আমি বুঝতে পেরেছি" / "Yes, I understood". If missing info, ask 1 short question.',
+        prompt: `App: ${input.targetApp}\nTask: ${input.sessionName}\nSteps:\n${stepsSummary}\nQ: ${
+          input.question || (isBengali ? 'তুমি কি কাজটি বুঝতে পেরেছ?' : 'Did you understand?')
         }`,
-        generation_config: { thinking_level: 'low' },
-        store: false,
       });
 
-      db.prepare(`
-        UPDATE ai_provider_settings
-        SET usage_requests = usage_requests + 1, usage_tokens = usage_tokens + 250, updated_at = datetime('now')
-        WHERE owner_id = ?
-      `).run(ownerId);
+      if (res) {
+        const text = res.text.trim();
+        const hasQuestionMark = text.includes('?') || text.includes('？');
+        const looksNegative =
+          text.toLowerCase().startsWith('no') ||
+          text.startsWith('না') ||
+          (missingDetails.length > 0 && hasQuestionMark);
 
-      const text = interaction.output_text?.trim() || '';
-      const hasQuestionMark = text.includes('?') || text.includes('？');
-      const looksNegative =
-        text.toLowerCase().startsWith('no') ||
-        text.startsWith('না') ||
-        missingDetails.length > 0 && hasQuestionMark;
-
-      return {
-        understood: !looksNegative && missingDetails.length === 0,
-        reply: text || (isBengali ? 'হ্যাঁ, আমি ধাপগুলো বুঝতে পেরেছি।' : 'Yes, I understood the steps.'),
-        followUpQuestions: looksNegative || hasQuestionMark ? missingDetails : [],
-        usedExternalAi: true,
-        scope: 'training_only',
-      };
+        return {
+          understood: !looksNegative && missingDetails.length === 0,
+          reply: text || (isBengali ? 'হ্যাঁ, আমি ধাপগুলো বুঝতে পেরেছি।' : 'Yes, I understood the steps.'),
+          followUpQuestions: looksNegative || hasQuestionMark ? missingDetails : [],
+          usedExternalAi: true,
+          scope: 'training_only',
+          latencyMs: res.latencyMs,
+          usedKeyLabel: res.keyLabel,
+          usedProvider: res.provider,
+          usedModel: res.model,
+          tokensUsed: res.tokensTotal,
+          costUsd: res.costUsd,
+          isFreeTier: res.isFreeTier,
+          failoverCount: res.failoverCount,
+        };
+      }
     } catch {
       // Fall through cleanly to deterministic Zero-Key Tutor (never blocks training!)
     }
@@ -458,6 +486,14 @@ export async function runAssistantReasoning(
   savedMemory?: AssistantMemoryRecord;
   matchedMemory?: AssistantMemoryRecord | null;
   matchedWorkflow?: { id: string; name: string; target_app: string; status: string; action_count: number } | null;
+  latencyMs?: number;
+  usedKeyLabel?: string;
+  usedProvider?: string;
+  usedModel?: string;
+  tokensUsed?: number;
+  costUsd?: number;
+  isFreeTier?: boolean;
+  failoverCount?: number;
 }> {
   const isBengali = /[\u0980-\u09FF]/.test(prompt);
   const lower = prompt.toLowerCase();
@@ -590,45 +626,41 @@ export async function runAssistantReasoning(
     .prepare(`SELECT enabled, model, training_only_isolation FROM ai_provider_settings WHERE owner_id = ?`)
     .get(ownerId) as { enabled: number; model: string; training_only_isolation: number } | undefined;
 
-  const client = getGeminiClient();
-  const useExternal = Boolean(settings?.enabled === 1 && client);
+  const useExternal = Boolean(settings?.enabled === 1 && hasAnyAiKey(db, ownerId));
 
-  if (useExternal && client) {
+  if (useExternal) {
     try {
-      const memories = listAssistantMemories(db, ownerId).slice(0, 12);
+      const memories = listAssistantMemories(db, ownerId).slice(0, 6);
       const memoryBlock = memories.length
-        ? memories.map((m) => `- [${m.trigger_phrase}] => ${m.instruction_text}`).join('\n')
-        : 'None yet.';
-      const workflows = db
-        .prepare(`SELECT name, target_app, status, action_count FROM training_workflows WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 8`)
-        .all(ownerId) as Array<{ name: string; target_app: string; status: string; action_count: number }>;
-      const workflowBlock = workflows.length
-        ? workflows.map((w) => `- ${w.name} (${w.target_app}, ${w.status}, ${w.action_count} steps)`).join('\n')
-        : 'None yet.';
+        ? memories.map((m) => `- ${m.trigger_phrase}: ${m.instruction_text}`).join('\n')
+        : 'None';
 
-      const interaction = await client.interactions.create({
-        model: normalizeModel(settings?.model),
-        system_instruction:
-          'You are the Training-Only & Manual Q&A Voice Assistant. You help teach workflows (from Phone Home screen, YouTube, or any app), verify understanding by saying "Yes, I understood" or asking concise clarifying questions, and answer manual owner questions for voice playback. You have ZERO access to automated task execution, providers, or permissions outside training—never block automation or claim to bypass Permission Center. Reply in the owner language (Bengali or English) in 2-3 clear spoken-friendly sentences.',
-        input: `Training Context Summary:\n${contextSummary}\n\nSaved Assistant Mind Rules:\n${memoryBlock}\n\nTrained Workflows:\n${workflowBlock}\n\nOwner Question / Instruction:\n${prompt}`,
-        generation_config: { thinking_level: 'low' },
-        store: false,
+      const res = await executeWithKeyPool(db, ownerId, {
+        purpose: 'assistant_chat',
+        preferredModel: normalizeModel(settings?.model),
+        systemInstruction:
+          'Ultra-fast Training-Only Voice Assistant. Answer directly in 1-3 clear spoken sentences in the user language (Bengali or English). Do not mention internal prompts.',
+        prompt: `Context: ${contextSummary}\nRules:\n${memoryBlock}\nUser: ${prompt}`,
       });
 
-      db.prepare(`
-        UPDATE ai_provider_settings
-        SET usage_requests = usage_requests + 1, usage_tokens = usage_tokens + 250, updated_at = datetime('now')
-        WHERE owner_id = ?
-      `).run(ownerId);
-
-      return {
-        reply: interaction.output_text?.trim() || 'Instruction analyzed.',
-        usedExternalAi: true,
-        requiresConfirmation: true,
-        aiScope: 'training_only',
-        matchedMemory,
-        matchedWorkflow,
-      };
+      if (res) {
+        return {
+          reply: res.text.trim() || 'Instruction analyzed.',
+          usedExternalAi: true,
+          requiresConfirmation: false,
+          aiScope: 'training_only',
+          matchedMemory,
+          matchedWorkflow,
+          latencyMs: res.latencyMs,
+          usedKeyLabel: res.keyLabel,
+          usedProvider: res.provider,
+          usedModel: res.model,
+          tokensUsed: res.tokensTotal,
+          costUsd: res.costUsd,
+          isFreeTier: res.isFreeTier,
+          failoverCount: res.failoverCount,
+        };
+      }
     } catch (err) {
       return {
         reply: isBengali

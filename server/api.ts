@@ -47,6 +47,15 @@ import {
   saveAssistantMemory,
   testAiProviderConnection,
 } from '../services/aiService.ts';
+import {
+  AI_PROVIDER_PRESETS,
+  createAiPoolKey,
+  getAiKeyPoolSnapshot,
+  mapRawKeyToRecord,
+  maskSecretApiKey,
+  testSinglePoolKey,
+  type RawAiKeyRow,
+} from '../services/aiKeyPool.ts';
 import { buildSourceArchiveBuffer } from './zipBuilder.ts';
 import type {
   AccountRecord,
@@ -1839,13 +1848,19 @@ export function createApiRouter(db: DatabaseSync) {
   // --- AI PROVIDER SETTINGS & ASSISTANT (STRICTLY TRAINING-ONLY ISOLATED) ---
   router.get('/settings/ai', requireAuth, (req: AuthedRequest, res) => {
     const row = db
-      .prepare(`SELECT enabled, provider, model, training_only_isolation, usage_requests, usage_tokens, last_test_status, last_test_at FROM ai_provider_settings WHERE owner_id = ?`)
+      .prepare(
+        `SELECT enabled, provider, model, training_only_isolation, fast_mode, auto_failover, server_env_key_enabled, usd_to_bdt_rate, usage_requests, usage_tokens, last_test_status, last_test_at FROM ai_provider_settings WHERE owner_id = ?`
+      )
       .get(req.user!.id) as
       | {
           enabled: number;
           provider: string;
           model: string;
           training_only_isolation: number;
+          fast_mode: number;
+          auto_failover: number;
+          server_env_key_enabled: number;
+          usd_to_bdt_rate: number;
           usage_requests: number;
           usage_tokens: number;
           last_test_status: string | null;
@@ -1853,17 +1868,41 @@ export function createApiRouter(db: DatabaseSync) {
         }
       | undefined;
 
+    const poolRow = db
+      .prepare(`SELECT COUNT(*) as total, SUM(CASE WHEN enabled = 1 AND status = 'active' THEN 1 ELSE 0 END) as active FROM ai_api_keys WHERE owner_id = ?`)
+      .get(req.user!.id) as { total: number; active: number | null } | undefined;
+
+    const normalizedModel =
+      row?.model === 'gemini-helium'
+        ? 'gemini-helium'
+        : row?.model === 'gemini-4-hydrogen'
+          ? 'gemini-4-hydrogen'
+          : 'gemini-3.5-flash-lite';
+
+    const rawEnvKeyPresent = Boolean(
+      process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+    );
+    const serverEnvKeyEnabled = row?.server_env_key_enabled !== 0;
+
     res.json({
       settings: {
         enabled: row?.enabled === 1,
         provider: row?.provider || 'gemini',
-        model: row?.model === 'gemini-3.5-flash-lite' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen',
+        model: normalizedModel,
         training_only_isolation: row?.training_only_isolation !== 0,
+        fast_mode: row?.fast_mode !== 0,
+        auto_failover: row?.auto_failover !== 0,
+        server_env_key_enabled: serverEnvKeyEnabled,
+        rawEnvKeyPresent,
+        usd_to_bdt_rate: Number(row?.usd_to_bdt_rate || 120),
         usage_requests: row?.usage_requests || 0,
         usage_tokens: row?.usage_tokens || 0,
         last_test_status: row?.last_test_status || null,
         last_test_at: row?.last_test_at || null,
-        serverKeyConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+        poolKeysTotal: Number(poolRow?.total || 0),
+        poolKeysActive: Number(poolRow?.active || 0),
+        serverKeyConfigured:
+          (rawEnvKeyPresent && serverEnvKeyEnabled) || Number(poolRow?.active || 0) > 0,
       },
     });
   });
@@ -1871,8 +1910,15 @@ export function createApiRouter(db: DatabaseSync) {
   router.put('/settings/ai', requireAuth, (req: AuthedRequest, res) => {
     const schema = z.object({
       enabled: z.boolean(),
-      model: z.enum(['gemini-4-hydrogen', 'gemini-3.5-flash-lite']).optional().default('gemini-4-hydrogen'),
+      model: z
+        .enum(['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'])
+        .optional()
+        .default('gemini-3.5-flash-lite'),
       training_only_isolation: z.boolean().optional().default(true),
+      fast_mode: z.boolean().optional(),
+      auto_failover: z.boolean().optional(),
+      server_env_key_enabled: z.boolean().optional(),
+      usd_to_bdt_rate: z.number().min(1).max(10000).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid AI settings' });
@@ -1882,13 +1928,35 @@ export function createApiRouter(db: DatabaseSync) {
 
     db.prepare(`
       UPDATE ai_provider_settings
-      SET enabled = ?, model = ?, training_only_isolation = ?, updated_at = datetime('now')
+      SET
+        enabled = ?,
+        model = ?,
+        training_only_isolation = ?,
+        fast_mode = COALESCE(?, fast_mode),
+        auto_failover = COALESCE(?, auto_failover),
+        server_env_key_enabled = COALESCE(?, server_env_key_enabled),
+        usd_to_bdt_rate = COALESCE(?, usd_to_bdt_rate),
+        updated_at = datetime('now')
       WHERE owner_id = ?
-    `).run(parsed.data.enabled ? 1 : 0, parsed.data.model, enforcedTrainingOnly, req.user!.id);
+    `).run(
+      parsed.data.enabled ? 1 : 0,
+      parsed.data.model,
+      enforcedTrainingOnly,
+      parsed.data.fast_mode === undefined ? null : parsed.data.fast_mode ? 1 : 0,
+      parsed.data.auto_failover === undefined ? null : parsed.data.auto_failover ? 1 : 0,
+      parsed.data.server_env_key_enabled === undefined
+        ? null
+        : parsed.data.server_env_key_enabled
+          ? 1
+          : 0,
+      parsed.data.usd_to_bdt_rate ?? null,
+      req.user!.id
+    );
 
     logAudit(db, req.user!.id, req.user!.email, 'ai_settings_updated', 'settings', req.user!.id, req.ip, {
       enabled: parsed.data.enabled,
       model: parsed.data.model,
+      server_env_key_enabled: parsed.data.server_env_key_enabled,
       training_only_isolation: true,
     });
     res.json({ ok: true, training_only_isolation: true });
@@ -1897,6 +1965,454 @@ export function createApiRouter(db: DatabaseSync) {
   router.post('/settings/ai/test', requireAuth, async (req: AuthedRequest, res) => {
     const result = await testAiProviderConnection(db, req.user!.id);
     res.json(result);
+  });
+
+  // --- AI API KEY POOL, CREDIT TRACKER & AUTO-FAILOVER ---
+  const AiProviderEnum = z.enum([
+    'gemini',
+    'groq',
+    'openrouter',
+    'openai',
+    'deepseek',
+    'mistral',
+    'anthropic',
+    'custom',
+  ]);
+
+  router.get('/ai-keys/providers', requireAuth, (_req, res) => {
+    res.json({ providers: Object.values(AI_PROVIDER_PRESETS) });
+  });
+
+  router.get('/ai-keys', requireAuth, (req: AuthedRequest, res) => {
+    const snapshot = getAiKeyPoolSnapshot(db, req.user!.id, {
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      provider: typeof req.query.provider === 'string' ? req.query.provider : undefined,
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      page: req.query.page ? Number(req.query.page) : 1,
+      pageSize: req.query.pageSize ? Number(req.query.pageSize) : 25,
+    });
+    res.json(snapshot);
+  });
+
+  router.post('/ai-keys', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      label: z.string().min(1).max(120),
+      provider: AiProviderEnum,
+      model: z.string().min(1).max(120).optional(),
+      base_url: z.string().max(400).optional().nullable(),
+      api_key: z.string().min(4).max(400),
+      is_free_tier: z.boolean().optional(),
+      credit_limit_usd: z.number().min(0).max(1_000_000).optional(),
+      credit_limit_tokens: z.number().min(0).max(10_000_000_000).optional(),
+      input_price_per_1m: z.number().min(0).max(10_000).optional(),
+      output_price_per_1m: z.number().min(0).max(10_000).optional(),
+      priority: z.number().int().min(1).max(100_000).optional(),
+      enabled: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid API key configuration' });
+    }
+
+    if (parsed.data.base_url && parsed.data.base_url.trim()) {
+      const urlCheck = await validateSafeExternalUrl(parsed.data.base_url.trim());
+      if (!urlCheck.ok) {
+        return res.status(400).json({ error: urlCheck.reason || 'Custom endpoint URL is not allowed' });
+      }
+    }
+
+    const key = createAiPoolKey(db, req.user!.id, parsed.data);
+    logAudit(db, req.user!.id, req.user!.email, 'ai_pool_key_added', 'ai_key', key.id, req.ip, {
+      provider: key.provider,
+      model: key.model,
+      is_free_tier: key.is_free_tier,
+      credit_limit_usd: key.credit_limit_usd,
+    });
+    res.status(201).json({ key });
+  });
+
+  router.post('/ai-keys/bulk', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      raw_text: z.string().min(4).max(500_000),
+      default_provider: AiProviderEnum.default('gemini'),
+      default_model: z.string().min(1).max(120).optional(),
+      default_base_url: z.string().max(400).optional().nullable(),
+      default_is_free_tier: z.boolean().optional().default(true),
+      default_credit_limit_usd: z.number().min(0).max(1_000_000).optional().default(0),
+      default_credit_limit_tokens: z.number().min(0).max(10_000_000_000).optional().default(0),
+      default_input_price_per_1m: z.number().min(0).max(10_000).optional(),
+      default_output_price_per_1m: z.number().min(0).max(10_000).optional(),
+      start_priority: z.number().int().min(1).max(100_000).optional().default(1),
+      label_prefix: z.string().min(1).max(60).optional().default('Key'),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid bulk import payload' });
+    }
+
+    const d = parsed.data;
+    if (d.default_base_url && d.default_base_url.trim()) {
+      const urlCheck = await validateSafeExternalUrl(d.default_base_url.trim());
+      if (!urlCheck.ok) {
+        return res.status(400).json({ error: urlCheck.reason || 'Custom endpoint URL is not allowed' });
+      }
+    }
+
+    const validProviders = new Set(Object.keys(AI_PROVIDER_PRESETS));
+    const lines = d.raw_text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('#'));
+
+    if (lines.length === 0) {
+      return res.status(400).json({ error: 'No API keys found in input.' });
+    }
+    if (lines.length > 1000) {
+      return res.status(400).json({ error: 'Maximum 1000 keys per bulk import batch.' });
+    }
+
+    const ownerId = req.user!.id;
+    const existingCountRow = db
+      .prepare(`SELECT COUNT(*) as cnt FROM ai_api_keys WHERE owner_id = ?`)
+      .get(ownerId) as { cnt: number };
+    const startIndex = Number(existingCountRow?.cnt || 0);
+
+    const insertStmt = db.prepare(`
+      INSERT INTO ai_api_keys (
+        id, owner_id, label, provider, model, base_url, api_key_encrypted, api_key_masked,
+        is_free_tier, credit_limit_usd, credit_limit_tokens, input_price_per_1m, output_price_per_1m,
+        priority, enabled, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active')
+    `);
+
+    let imported = 0;
+    let skipped = 0;
+
+    db.exec('BEGIN');
+    try {
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const parts = line.split(',').map((p) => p.trim());
+        let label = `${d.label_prefix} #${String(startIndex + imported + 1).padStart(3, '0')}`;
+        let provider = d.default_provider;
+        let rawKey = '';
+        let creditLimitUsd = d.default_credit_limit_usd;
+        let isFree = d.default_is_free_tier;
+
+        if (parts.length === 1) {
+          rawKey = parts[0];
+        } else if (parts.length === 2) {
+          label = parts[0] || label;
+          rawKey = parts[1];
+        } else {
+          label = parts[0] || label;
+          const maybeProv = parts[1].toLowerCase();
+          if (validProviders.has(maybeProv)) {
+            provider = maybeProv as z.infer<typeof AiProviderEnum>;
+          }
+          rawKey = parts[2] || '';
+          if (parts[3] !== undefined && parts[3] !== '') {
+            const num = Number(parts[3]);
+            if (Number.isFinite(num) && num >= 0) creditLimitUsd = num;
+          }
+          if (parts[4] !== undefined && parts[4] !== '') {
+            const flag = parts[4].toLowerCase();
+            isFree = flag === 'free' || flag === 'true' || flag === '1';
+          }
+        }
+
+        if (rawKey.length < 4 || rawKey.length > 400) {
+          skipped += 1;
+          continue;
+        }
+
+        const preset = AI_PROVIDER_PRESETS[provider] || AI_PROVIDER_PRESETS.custom;
+        const model = (d.default_model || preset.defaultModel).trim();
+        const baseUrl = d.default_base_url ? d.default_base_url.trim() : preset.baseUrl;
+        const inPrice = isFree ? 0 : (d.default_input_price_per_1m ?? preset.defaultInputPricePer1m);
+        const outPrice = isFree ? 0 : (d.default_output_price_per_1m ?? preset.defaultOutputPricePer1m);
+
+        insertStmt.run(
+          `aikey_${generateToken(8)}`,
+          ownerId,
+          label.slice(0, 120),
+          provider,
+          model,
+          baseUrl,
+          encryptSecret(rawKey),
+          maskSecretApiKey(rawKey),
+          isFree ? 1 : 0,
+          creditLimitUsd,
+          Math.floor(d.default_credit_limit_tokens || 0),
+          inPrice,
+          outPrice,
+          d.start_priority + i
+        );
+        imported += 1;
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    logAudit(db, ownerId, req.user!.email, 'ai_pool_keys_bulk_imported', 'ai_key', null, req.ip, {
+      imported,
+      skipped,
+      default_provider: d.default_provider,
+    });
+
+    res.status(201).json({ ok: true, imported, skipped });
+  });
+
+  router.put('/ai-keys/pool-settings', requireAuth, (req: AuthedRequest, res) => {
+    const schema = z.object({
+      fast_mode: z.boolean().optional(),
+      auto_failover: z.boolean().optional(),
+      server_env_key_enabled: z.boolean().optional(),
+      usd_to_bdt_rate: z.number().min(1).max(10000).optional(),
+      model: z.enum(['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen']).optional(),
+      enabled: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid pool settings' });
+
+    const d = parsed.data;
+    db.prepare(`
+      UPDATE ai_provider_settings
+      SET
+        fast_mode = COALESCE(?, fast_mode),
+        auto_failover = COALESCE(?, auto_failover),
+        server_env_key_enabled = COALESCE(?, server_env_key_enabled),
+        usd_to_bdt_rate = COALESCE(?, usd_to_bdt_rate),
+        model = COALESCE(?, model),
+        enabled = COALESCE(?, enabled),
+        updated_at = datetime('now')
+      WHERE owner_id = ?
+    `).run(
+      d.fast_mode === undefined ? null : d.fast_mode ? 1 : 0,
+      d.auto_failover === undefined ? null : d.auto_failover ? 1 : 0,
+      d.server_env_key_enabled === undefined ? null : d.server_env_key_enabled ? 1 : 0,
+      d.usd_to_bdt_rate ?? null,
+      d.model ?? null,
+      d.enabled === undefined ? null : d.enabled ? 1 : 0,
+      req.user!.id
+    );
+    res.json({ ok: true });
+  });
+
+  router.post('/ai-keys/bulk-action', requireAuth, (req: AuthedRequest, res) => {
+    const schema = z.object({
+      action: z.enum([
+        'reset_exhausted',
+        'reset_all_status',
+        'enable_all',
+        'disable_all',
+        'enable_provider',
+        'disable_provider',
+        'delete_ids',
+      ]),
+      provider: AiProviderEnum.optional(),
+      ids: z.array(z.string()).max(1000).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid bulk action' });
+
+    const ownerId = req.user!.id;
+    let affected = 0;
+
+    if (parsed.data.action === 'reset_exhausted') {
+      const r = db
+        .prepare(`
+          UPDATE ai_api_keys
+          SET status = 'active', cooldown_until = NULL, last_error = NULL, updated_at = datetime('now')
+          WHERE owner_id = ? AND enabled = 1 AND status IN ('exhausted', 'cooldown', 'error')
+        `)
+        .run(ownerId);
+      affected = Number(r.changes || 0);
+    } else if (parsed.data.action === 'reset_all_status') {
+      const r = db
+        .prepare(`
+          UPDATE ai_api_keys
+          SET status = 'active', cooldown_until = NULL, last_error = NULL,
+              credit_used_usd = 0, tokens_input_used = 0, tokens_output_used = 0, tokens_total_used = 0,
+              updated_at = datetime('now')
+          WHERE owner_id = ? AND enabled = 1
+        `)
+        .run(ownerId);
+      affected = Number(r.changes || 0);
+    } else if (parsed.data.action === 'enable_all') {
+      const r = db
+        .prepare(`UPDATE ai_api_keys SET enabled = 1, status = CASE WHEN status = 'disabled' THEN 'active' ELSE status END, updated_at = datetime('now') WHERE owner_id = ?`)
+        .run(ownerId);
+      affected = Number(r.changes || 0);
+    } else if (parsed.data.action === 'disable_all') {
+      const r = db
+        .prepare(`UPDATE ai_api_keys SET enabled = 0, status = 'disabled', updated_at = datetime('now') WHERE owner_id = ?`)
+        .run(ownerId);
+      affected = Number(r.changes || 0);
+    } else if (parsed.data.action === 'enable_provider') {
+      if (!parsed.data.provider) return res.status(400).json({ error: 'Provider is required' });
+      const r = db
+        .prepare(`UPDATE ai_api_keys SET enabled = 1, status = CASE WHEN status = 'disabled' THEN 'active' ELSE status END, updated_at = datetime('now') WHERE owner_id = ? AND provider = ?`)
+        .run(ownerId, parsed.data.provider);
+      affected = Number(r.changes || 0);
+    } else if (parsed.data.action === 'disable_provider') {
+      if (!parsed.data.provider) return res.status(400).json({ error: 'Provider is required' });
+      const r = db
+        .prepare(`UPDATE ai_api_keys SET enabled = 0, status = 'disabled', updated_at = datetime('now') WHERE owner_id = ? AND provider = ?`)
+        .run(ownerId, parsed.data.provider);
+      affected = Number(r.changes || 0);
+    } else if (parsed.data.action === 'delete_ids' && parsed.data.ids?.length) {
+      const del = db.prepare(`DELETE FROM ai_api_keys WHERE id = ? AND owner_id = ?`);
+      db.exec('BEGIN');
+      try {
+        for (const id of parsed.data.ids) {
+          affected += Number(del.run(id, ownerId).changes || 0);
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    res.json({ ok: true, affected });
+  });
+
+  router.post('/ai-keys/test-failover', requireAuth, async (req: AuthedRequest, res) => {
+    const result = await testAiProviderConnection(db, req.user!.id);
+    res.json(result);
+  });
+
+  router.put('/ai-keys/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      label: z.string().min(1).max(120).optional(),
+      provider: AiProviderEnum.optional(),
+      model: z.string().min(1).max(120).optional(),
+      base_url: z.string().max(400).optional().nullable(),
+      api_key: z.string().min(4).max(400).optional(),
+      is_free_tier: z.boolean().optional(),
+      credit_limit_usd: z.number().min(0).max(1_000_000).optional(),
+      credit_limit_tokens: z.number().min(0).max(10_000_000_000).optional(),
+      input_price_per_1m: z.number().min(0).max(10_000).optional(),
+      output_price_per_1m: z.number().min(0).max(10_000).optional(),
+      priority: z.number().int().min(1).max(100_000).optional(),
+      enabled: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid update payload' });
+
+    const keyId = String(req.params.id);
+    const ownerId = req.user!.id;
+    const existing = db.prepare(`SELECT * FROM ai_api_keys WHERE id = ? AND owner_id = ?`).get(keyId, ownerId) as RawAiKeyRow | undefined;
+    if (!existing) return res.status(404).json({ error: 'API key not found' });
+
+    const d = parsed.data;
+    if (d.base_url && d.base_url.trim()) {
+      const urlCheck = await validateSafeExternalUrl(d.base_url.trim());
+      if (!urlCheck.ok) {
+        return res.status(400).json({ error: urlCheck.reason || 'Custom endpoint URL is not allowed' });
+      }
+    }
+
+    const nextEnabled = d.enabled !== undefined ? (d.enabled ? 1 : 0) : existing.enabled;
+    const nextStatus: string =
+      d.enabled === false
+        ? 'disabled'
+        : d.enabled === true && existing.status === 'disabled'
+          ? 'active'
+          : existing.status;
+
+    const nextFree = d.is_free_tier !== undefined ? (d.is_free_tier ? 1 : 0) : existing.is_free_tier;
+    const encrypted = d.api_key ? encryptSecret(d.api_key.trim()) : existing.api_key_encrypted;
+    const masked = d.api_key ? maskSecretApiKey(d.api_key.trim()) : existing.api_key_masked;
+
+    db.prepare(`
+      UPDATE ai_api_keys
+      SET
+        label = ?,
+        provider = ?,
+        model = ?,
+        base_url = ?,
+        api_key_encrypted = ?,
+        api_key_masked = ?,
+        is_free_tier = ?,
+        credit_limit_usd = ?,
+        credit_limit_tokens = ?,
+        input_price_per_1m = ?,
+        output_price_per_1m = ?,
+        priority = ?,
+        enabled = ?,
+        status = ?,
+        updated_at = datetime('now')
+      WHERE id = ? AND owner_id = ?
+    `).run(
+      d.label !== undefined ? d.label.trim() : existing.label,
+      d.provider ?? existing.provider,
+      d.model !== undefined ? d.model.trim() : existing.model,
+      d.base_url !== undefined ? (d.base_url ? d.base_url.trim() : null) : existing.base_url,
+      encrypted,
+      masked,
+      nextFree,
+      d.credit_limit_usd ?? existing.credit_limit_usd,
+      d.credit_limit_tokens !== undefined ? Math.floor(d.credit_limit_tokens) : existing.credit_limit_tokens,
+      nextFree === 1 ? 0 : (d.input_price_per_1m ?? existing.input_price_per_1m),
+      nextFree === 1 ? 0 : (d.output_price_per_1m ?? existing.output_price_per_1m),
+      d.priority ?? existing.priority,
+      nextEnabled,
+      nextStatus,
+      keyId,
+      ownerId
+    );
+
+    const updated = db.prepare(`SELECT * FROM ai_api_keys WHERE id = ? AND owner_id = ?`).get(keyId, ownerId) as unknown as RawAiKeyRow;
+    res.json({ key: mapRawKeyToRecord(updated) });
+  });
+
+  router.post('/ai-keys/:id/reset', requireAuth, (req: AuthedRequest, res) => {
+    const schema = z.object({ resetUsage: z.boolean().optional().default(false) });
+    const parsed = schema.safeParse(req.body || {});
+    const resetUsage = parsed.success && parsed.data.resetUsage;
+    const keyId = String(req.params.id);
+    const ownerId = req.user!.id;
+
+    const existing = db.prepare(`SELECT id, enabled FROM ai_api_keys WHERE id = ? AND owner_id = ?`).get(keyId, ownerId) as { id: string; enabled: number } | undefined;
+    if (!existing) return res.status(404).json({ error: 'API key not found' });
+
+    if (resetUsage) {
+      db.prepare(`
+        UPDATE ai_api_keys
+        SET status = ?, cooldown_until = NULL, last_error = NULL,
+            credit_used_usd = 0, tokens_input_used = 0, tokens_output_used = 0, tokens_total_used = 0,
+            requests_total = 0, requests_failed = 0, updated_at = datetime('now')
+        WHERE id = ? AND owner_id = ?
+      `).run(existing.enabled === 1 ? 'active' : 'disabled', keyId, ownerId);
+    } else {
+      db.prepare(`
+        UPDATE ai_api_keys
+        SET status = ?, cooldown_until = NULL, last_error = NULL, updated_at = datetime('now')
+        WHERE id = ? AND owner_id = ?
+      `).run(existing.enabled === 1 ? 'active' : 'disabled', keyId, ownerId);
+    }
+
+    const updated = db.prepare(`SELECT * FROM ai_api_keys WHERE id = ? AND owner_id = ?`).get(keyId, ownerId) as unknown as RawAiKeyRow;
+    res.json({ key: mapRawKeyToRecord(updated) });
+  });
+
+  router.post('/ai-keys/:id/test', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const result = await testSinglePoolKey(db, req.user!.id, String(req.params.id));
+      res.json(result);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Test failed' });
+    }
+  });
+
+  router.delete('/ai-keys/:id', requireAuth, (req: AuthedRequest, res) => {
+    const deleted = db.prepare(`DELETE FROM ai_api_keys WHERE id = ? AND owner_id = ?`).run(String(req.params.id), req.user!.id);
+    if (deleted.changes === 0) return res.status(404).json({ error: 'API key not found' });
+    res.json({ ok: true });
   });
 
   router.get('/assistant/memories', requireAuth, (req: AuthedRequest, res) => {
